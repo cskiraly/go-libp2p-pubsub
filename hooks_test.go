@@ -28,6 +28,19 @@ type recHooks struct {
 	holdings []string
 	up, down []peer.ID
 	beats    int
+	subs     []recSub
+}
+
+type recSub struct {
+	p     peer.ID
+	topic string
+	on    bool
+}
+
+func (r *recHooks) Subscribed(p peer.ID, topic string, on bool) {
+	r.mu.Lock()
+	r.subs = append(r.subs, recSub{p, topic, on})
+	r.mu.Unlock()
 }
 
 type recMsg struct {
@@ -431,6 +444,59 @@ func TestHooksHeartbeatDo(t *testing.T) {
 			if v != i {
 				t.Fatalf("call %d ran as %d: Do lost the order", v, i)
 			}
+		}
+	})
+}
+
+// Subscribed reports each peer's subscription change once, and Peers follows it.
+func TestHooksSubscribed(t *testing.T) {
+	synctestTest(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		hosts := getDefaultHosts(t, 2)
+		hb := &recHooks{}
+		a := getGossipsub(ctx, hosts[0])
+		getGossipsub(ctx, hosts[1], WithRouterHooks(hb))
+		connect(t, hosts[0], hosts[1])
+		time.Sleep(time.Second)
+		A := hosts[0].ID()
+		peers := func() []peer.ID {
+			var ps []peer.ID
+			h := hb.handle()
+			onLoop(h, func() { ps = h.Peers("t") })
+			return ps
+		}
+		subs := func() []recSub {
+			hb.mu.Lock()
+			defer hb.mu.Unlock()
+			var out []recSub
+			for _, s := range hb.subs {
+				if s.topic == "t" {
+					out = append(out, s)
+				}
+			}
+			return out
+		}
+
+		tops, ss := subscribed(t, "t", a)
+		time.Sleep(time.Second)
+		if got := subs(); len(got) != 1 || got[0] != (recSub{A, "t", true}) {
+			t.Fatalf("after A subscribed, Subscribed got %v, want (A, t, on) once", got)
+		}
+		if got := peers(); len(got) != 1 || got[0] != A {
+			t.Fatalf("Peers(t) = %v, want [A]", got)
+		}
+
+		ss[0].Cancel()
+		if err := tops[0].Close(); err != nil {
+			t.Fatal(err)
+		}
+		time.Sleep(time.Second)
+		if got := subs(); len(got) != 2 || got[1] != (recSub{A, "t", false}) {
+			t.Fatalf("after A left, Subscribed got %v, want (A, t, on) then (A, t, off)", got)
+		}
+		if got := peers(); len(got) != 0 {
+			t.Fatalf("Peers(t) = %v, want none", got)
 		}
 	})
 }

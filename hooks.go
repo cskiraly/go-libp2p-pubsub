@@ -47,6 +47,12 @@ type RouterHooks interface {
 	PeerUp(p peer.ID, proto protocol.ID)
 	PeerDown(p peer.ID)
 
+	// Subscribed is a change in p's subscription to topic, any topic, once the subscription
+	// filter has passed it: on when p subscribes and wasn't subscribed, off when p unsubscribes
+	// and was. Each change is reported, none coalesced. A peer's subscriptions end with PeerDown
+	// without a call here.
+	Subscribed(p peer.ID, topic string, on bool)
+
 	// Heartbeat runs at the start of each of gossipsub's heartbeats, before it maintains the
 	// mesh and emits gossip.
 	Heartbeat()
@@ -66,9 +72,10 @@ func (NopHooks) Asks(_ peer.ID, iwant []*pb.ControlIWant) []*pb.ControlIWant { r
 func (NopHooks) Holdings(_ peer.ID, idontwant []*pb.ControlIDontWant) []*pb.ControlIDontWant {
 	return idontwant
 }
-func (NopHooks) PeerUp(peer.ID, protocol.ID) {}
-func (NopHooks) PeerDown(peer.ID)            {}
-func (NopHooks) Heartbeat()                  {}
+func (NopHooks) PeerUp(peer.ID, protocol.ID)      {}
+func (NopHooks) PeerDown(peer.ID)                 {}
+func (NopHooks) Subscribed(peer.ID, string, bool) {}
+func (NopHooks) Heartbeat()                       {}
 
 // WithRouterHooks runs hooks in the gossipsub router.
 func WithRouterHooks(hooks RouterHooks) Option {
@@ -133,6 +140,17 @@ func (h *HookHandle) Mesh(topic string) []peer.ID {
 	return out
 }
 
+// Peers is the peers subscribed to topic, sorted.
+func (h *HookHandle) Peers(topic string) []peer.ID {
+	m := h.gs.p.topics[topic]
+	out := make([]peer.ID, 0, len(m))
+	for p := range m {
+		out = append(out, p)
+	}
+	slices.Sort(out)
+	return out
+}
+
 // Unwanted reports whether p sent an IDONTWANT for id that gossipsub still keeps.
 func (h *HookHandle) Unwanted(p peer.ID, id string) bool {
 	_, ok := h.gs.unwanted[p][computeChecksum(id)]
@@ -187,4 +205,16 @@ func (gs *GossipSubRouter) claimMessage(from peer.ID, msg *pb.Message) bool {
 // messageClaimer is a router whose hooks may take messages before the subscription check.
 type messageClaimer interface {
 	claimMessage(from peer.ID, msg *pb.Message) bool
+}
+
+// peerSubscribed tells the hooks of a change in p's subscription to topic.
+func (gs *GossipSubRouter) peerSubscribed(p peer.ID, topic string, on bool) {
+	if gs.hooks != nil {
+		gs.hooks.Subscribed(p, topic, on)
+	}
+}
+
+// subscriptionWatcher is a router whose hooks are told of each peer's subscription changes.
+type subscriptionWatcher interface {
+	peerSubscribed(p peer.ID, topic string, on bool)
 }

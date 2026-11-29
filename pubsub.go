@@ -1515,6 +1515,7 @@ func (p *PubSub) handleIncomingRPC(rpc *RPC) {
 		}
 	}
 
+	watcher, _ := p.rt.(subscriptionWatcher)
 	for _, subopt := range subs {
 		t := subopt.GetTopicid()
 
@@ -1537,6 +1538,9 @@ func (p *PubSub) handleIncomingRPC(rpc *RPC) {
 					peer := rpc.from
 					topic.sendNotification(PeerEvent{PeerJoin, peer})
 				}
+				if watcher != nil {
+					watcher.peerSubscribed(rpc.from, t, true)
+				}
 			}
 		} else {
 			tmap, ok := p.topics[t]
@@ -1549,6 +1553,9 @@ func (p *PubSub) handleIncomingRPC(rpc *RPC) {
 					delete(p.topics, t)
 				}
 				p.notifyLeave(t, rpc.from)
+				if watcher != nil {
+					watcher.peerSubscribed(rpc.from, t, false)
+				}
 			}
 		}
 	}
