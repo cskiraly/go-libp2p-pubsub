@@ -42,6 +42,12 @@ type RouterHooks interface {
 	Asks(from peer.ID, iwant []*pb.ControlIWant) []*pb.ControlIWant
 	Holdings(from peer.ID, idontwant []*pb.ControlIDontWant) []*pb.ControlIDontWant
 
+	// EndRPC is the end of an RPC from a peer: the router has handled it, and every Message,
+	// Offers, Asks and Holdings call it caused came before this one. A hook can treat what one RPC
+	// brought as a whole. An RPC the router drops before it handles any of it (from a graylisted
+	// peer, say) has no EndRPC.
+	EndRPC(from peer.ID)
+
 	// PeerUp is p's outgoing stream up, with the protocol it speaks: from now on HookHandle.Send
 	// can queue to p. PeerDown is the stream closed: p's queue is gone, and every RPC still in it
 	// was reported dropped.
@@ -80,6 +86,7 @@ func (NopHooks) Asks(_ peer.ID, iwant []*pb.ControlIWant) []*pb.ControlIWant { r
 func (NopHooks) Holdings(_ peer.ID, idontwant []*pb.ControlIDontWant) []*pb.ControlIDontWant {
 	return idontwant
 }
+func (NopHooks) EndRPC(peer.ID)                      {}
 func (NopHooks) PeerUp(peer.ID, protocol.ID)         {}
 func (NopHooks) PeerDown(peer.ID)                    {}
 func (NopHooks) Subscribed(peer.ID, string, bool)    {}

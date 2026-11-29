@@ -30,6 +30,27 @@ type recHooks struct {
 	beats    int
 	subs     []recSub
 	mesh     []recSub
+	// log is msg, offers, asks and holdings for each call that took something, and end at an
+	// RPC's end after one that did (took).
+	log  []string
+	took bool
+}
+
+// note logs kind, a call that took something.
+func (r *recHooks) note(kind string) {
+	r.mu.Lock()
+	r.log = append(r.log, kind)
+	r.took = true
+	r.mu.Unlock()
+}
+
+func (r *recHooks) EndRPC(peer.ID) {
+	r.mu.Lock()
+	if r.took {
+		r.log = append(r.log, "end")
+		r.took = false
+	}
+	r.mu.Unlock()
 }
 
 type recSub struct {
@@ -69,10 +90,12 @@ func (r *recHooks) Message(from peer.ID, msg *pb.Message) {
 	r.mu.Lock()
 	r.msgs = append(r.msgs, recMsg{from, string(msg.GetData())})
 	r.mu.Unlock()
+	r.note("msg")
 }
 
-// take moves the ids of ids that r takes into *got and returns the rest.
-func (r *recHooks) take(got *[]string, ids []string) []string {
+// take moves the ids of ids that r takes into *got and returns the rest; a call that takes one is
+// logged as kind.
+func (r *recHooks) take(kind string, got *[]string, ids []string) []string {
 	rest := ids[:0:0]
 	for _, id := range ids {
 		taken := false
@@ -89,26 +112,29 @@ func (r *recHooks) take(got *[]string, ids []string) []string {
 			rest = append(rest, id)
 		}
 	}
+	if len(rest) < len(ids) {
+		r.note(kind)
+	}
 	return rest
 }
 
 func (r *recHooks) Offers(_ peer.ID, ihave []*pb.ControlIHave) []*pb.ControlIHave {
 	for _, e := range ihave {
-		e.MessageIDs = r.take(&r.offers, e.MessageIDs)
+		e.MessageIDs = r.take("offers", &r.offers, e.MessageIDs)
 	}
 	return ihave
 }
 
 func (r *recHooks) Asks(_ peer.ID, iwant []*pb.ControlIWant) []*pb.ControlIWant {
 	for _, e := range iwant {
-		e.MessageIDs = r.take(&r.asks, e.MessageIDs)
+		e.MessageIDs = r.take("asks", &r.asks, e.MessageIDs)
 	}
 	return iwant
 }
 
 func (r *recHooks) Holdings(_ peer.ID, idontwant []*pb.ControlIDontWant) []*pb.ControlIDontWant {
 	for _, e := range idontwant {
-		e.MessageIDs = r.take(&r.holdings, e.MessageIDs)
+		e.MessageIDs = r.take("holdings", &r.holdings, e.MessageIDs)
 	}
 	return idontwant
 }
@@ -573,6 +599,50 @@ func TestHooksMesh(t *testing.T) {
 		}
 		if got := mesh(); len(got) != 0 {
 			t.Fatalf("Mesh(t) = %v, want none", got)
+		}
+	})
+}
+
+// The router ends each RPC it handled with EndRPC, after every hook the RPC caused.
+func TestHooksEndRPC(t *testing.T) {
+	synctestTest(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		hosts := getDefaultHosts(t, 2)
+		ha := &recHooks{}
+		hb := &recHooks{topics: map[string]bool{"t": true}, takes: []string{"WANT\x04", "HAVE\x01", "HAVE\x04"}}
+		a := getGossipsub(ctx, hosts[0], WithRouterHooks(ha))
+		b := getGossipsub(ctx, hosts[1], WithRouterHooks(hb))
+		connect(t, hosts[0], hosts[1])
+		subscribed(t, "t", a, b)
+		time.Sleep(2 * time.Second)
+		hb.mu.Lock()
+		hb.log, hb.took = nil, false
+		hb.mu.Unlock()
+
+		topic := "t"
+		msg := func(data string) []*pb.Message { return []*pb.Message{{Topic: &topic, Data: []byte(data)}} }
+		rpcs := []*RPC{
+			{RPC: pb.RPC{Publish: msg("x"), Control: &pb.ControlMessage{
+				Ihave:     []*pb.ControlIHave{{TopicID: &topic, MessageIDs: []string{have1}}},
+				Iwant:     []*pb.ControlIWant{{MessageIDs: []string{wantID}}},
+				Idontwant: []*pb.ControlIDontWant{{MessageIDs: []string{haveID}}},
+			}}},
+			{RPC: pb.RPC{Publish: msg("y")}},
+			{RPC: pb.RPC{Control: &pb.ControlMessage{Iwant: []*pb.ControlIWant{{MessageIDs: []string{wantID}}}}}},
+		}
+		for i, rpc := range rpcs {
+			if !send(ha.handle(), hosts[1].ID(), rpc, nil) {
+				t.Fatalf("A's queue to B refused RPC %d", i+1)
+			}
+			time.Sleep(time.Second)
+		}
+
+		hb.mu.Lock()
+		got := strings.Join(hb.log, " ")
+		hb.mu.Unlock()
+		if want := "msg offers asks holdings end msg end asks end"; got != want {
+			t.Fatalf("B's hooks logged %q, want %q", got, want)
 		}
 	})
 }

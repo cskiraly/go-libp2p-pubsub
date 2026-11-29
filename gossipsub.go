@@ -922,6 +922,9 @@ func (gs *GossipSubRouter) Preprocess(from peer.ID, msgs []*Message) {
 }
 
 func (gs *GossipSubRouter) HandleRPC(rpc *RPC) {
+	if gs.hooks != nil {
+		defer gs.hooks.EndRPC(rpc.from)
+	}
 	err := gs.extensions.HandleRPC(rpc)
 	if err != nil {
 		gs.logger.Debug("error in handling RPC", "from", rpc.from, "err", err)
