@@ -53,6 +53,13 @@ type RouterHooks interface {
 	// without a call here.
 	Subscribed(p peer.ID, topic string, on bool)
 
+	// Grafted is p put in topic's mesh, once the router has committed it; cause says how.
+	// Pruned is p taken out of topic's mesh while its stream stays up: by its PRUNE, by the
+	// node's Leave, or by the heartbeat. A peer whose stream closes leaves every mesh with
+	// PeerDown, without a call here.
+	Grafted(p peer.ID, topic string, cause GraftCause)
+	Pruned(p peer.ID, topic string)
+
 	// Heartbeat runs at the start of each of gossipsub's heartbeats, before it maintains the
 	// mesh and emits gossip.
 	Heartbeat()
@@ -72,10 +79,38 @@ func (NopHooks) Asks(_ peer.ID, iwant []*pb.ControlIWant) []*pb.ControlIWant { r
 func (NopHooks) Holdings(_ peer.ID, idontwant []*pb.ControlIDontWant) []*pb.ControlIDontWant {
 	return idontwant
 }
-func (NopHooks) PeerUp(peer.ID, protocol.ID)      {}
-func (NopHooks) PeerDown(peer.ID)                 {}
-func (NopHooks) Subscribed(peer.ID, string, bool) {}
-func (NopHooks) Heartbeat()                       {}
+func (NopHooks) PeerUp(peer.ID, protocol.ID)         {}
+func (NopHooks) PeerDown(peer.ID)                    {}
+func (NopHooks) Subscribed(peer.ID, string, bool)    {}
+func (NopHooks) Grafted(peer.ID, string, GraftCause) {}
+func (NopHooks) Pruned(peer.ID, string)              {}
+func (NopHooks) Heartbeat()                          {}
+
+// GraftCause is how a peer came into a topic's mesh.
+type GraftCause uint8
+
+const (
+	// GraftAccepted: the router accepted the peer's GRAFT.
+	GraftAccepted GraftCause = iota + 1
+	// GraftJoined: the node joined the topic and grafted the peer.
+	GraftJoined
+	// GraftHeartbeat: the heartbeat's upkeep grafted the peer.
+	GraftHeartbeat
+)
+
+// meshGrafted tells the hooks that p is in topic's mesh.
+func (gs *GossipSubRouter) meshGrafted(p peer.ID, topic string, cause GraftCause) {
+	if gs.hooks != nil {
+		gs.hooks.Grafted(p, topic, cause)
+	}
+}
+
+// meshPruned tells the hooks that p left topic's mesh.
+func (gs *GossipSubRouter) meshPruned(p peer.ID, topic string) {
+	if gs.hooks != nil {
+		gs.hooks.Pruned(p, topic)
+	}
+}
 
 // WithRouterHooks runs hooks in the gossipsub router.
 func WithRouterHooks(hooks RouterHooks) Option {

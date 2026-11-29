@@ -29,6 +29,7 @@ type recHooks struct {
 	up, down []peer.ID
 	beats    int
 	subs     []recSub
+	mesh     []recSub
 }
 
 type recSub struct {
@@ -40,6 +41,19 @@ type recSub struct {
 func (r *recHooks) Subscribed(p peer.ID, topic string, on bool) {
 	r.mu.Lock()
 	r.subs = append(r.subs, recSub{p, topic, on})
+	r.mu.Unlock()
+}
+
+// Grafted and Pruned are recorded in mesh as subscriptions are: on for a graft, off for a prune.
+func (r *recHooks) Grafted(p peer.ID, topic string, _ GraftCause) {
+	r.mu.Lock()
+	r.mesh = append(r.mesh, recSub{p, topic, true})
+	r.mu.Unlock()
+}
+
+func (r *recHooks) Pruned(p peer.ID, topic string) {
+	r.mu.Lock()
+	r.mesh = append(r.mesh, recSub{p, topic, false})
 	r.mu.Unlock()
 }
 
@@ -497,6 +511,59 @@ func TestHooksSubscribed(t *testing.T) {
 		}
 		if got := peers(); len(got) != 0 {
 			t.Fatalf("Peers(t) = %v, want none", got)
+		}
+	})
+}
+
+// Grafted and Pruned report each committed change of a topic's mesh once, and Mesh follows them.
+func TestHooksMesh(t *testing.T) {
+	synctestTest(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		hosts := getDefaultHosts(t, 2)
+		hb := &recHooks{}
+		a := getGossipsub(ctx, hosts[0])
+		b := getGossipsub(ctx, hosts[1], WithRouterHooks(hb))
+		connect(t, hosts[0], hosts[1])
+		tops, ss := subscribed(t, "t", a, b)
+		time.Sleep(3 * time.Second)
+		A := hosts[0].ID()
+		changes := func() (grafts, prunes int) {
+			hb.mu.Lock()
+			defer hb.mu.Unlock()
+			for _, c := range hb.mesh {
+				switch {
+				case c.p == A && c.topic == "t" && c.on:
+					grafts++
+				case c.p == A && c.topic == "t":
+					prunes++
+				}
+			}
+			return grafts, prunes
+		}
+		mesh := func() []peer.ID {
+			var ps []peer.ID
+			h := hb.handle()
+			onLoop(h, func() { ps = h.Mesh("t") })
+			return ps
+		}
+		if g, p := changes(); g != 1 || p != 0 {
+			t.Fatalf("after both joined: %d grafts and %d prunes of A, want 1 and 0", g, p)
+		}
+		if got := mesh(); len(got) != 1 || got[0] != A {
+			t.Fatalf("Mesh(t) = %v, want [A]", got)
+		}
+
+		ss[0].Cancel()
+		if err := tops[0].Close(); err != nil {
+			t.Fatal(err)
+		}
+		time.Sleep(2 * time.Second)
+		if g, p := changes(); g != 1 || p != 1 {
+			t.Fatalf("after A left: %d grafts and %d prunes of A, want 1 and 1", g, p)
+		}
+		if got := mesh(); len(got) != 0 {
+			t.Fatalf("Mesh(t) = %v, want none", got)
 		}
 	})
 }

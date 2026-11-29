@@ -1162,6 +1162,7 @@ func (gs *GossipSubRouter) handleGraft(p peer.ID, ctl *pb.ControlMessage) []*pb.
 		gs.logger.Debug("GRAFT: add mesh link from peer in topic", "peer", p, "topic", topic)
 		gs.tracer.Graft(p, topic)
 		peers[p] = struct{}{}
+		gs.meshGrafted(p, topic, GraftAccepted)
 	}
 
 	if len(prune) == 0 {
@@ -1188,7 +1189,10 @@ func (gs *GossipSubRouter) handlePrune(p peer.ID, ctl *pb.ControlMessage) {
 
 		gs.logger.Debug("PRUNE: Remove mesh link to peer in topic", "peer", p, "topic", topic)
 		gs.tracer.Prune(p, topic)
-		delete(peers, p)
+		if _, in := peers[p]; in {
+			delete(peers, p)
+			gs.meshPruned(p, topic)
+		}
 		// is there a backoff specified by the peer? if so obey it.
 		backoff := prune.GetBackoff()
 		if backoff > 0 {
@@ -1519,6 +1523,7 @@ func (gs *GossipSubRouter) Join(topic string) {
 	for p := range gmap {
 		gs.logger.Debug("JOIN: Add mesh link to peer in topic", "peer", p, "topic", topic)
 		gs.tracer.Graft(p, topic)
+		gs.meshGrafted(p, topic, GraftJoined)
 		gs.sendGraft(p, topic)
 	}
 }
@@ -1537,6 +1542,7 @@ func (gs *GossipSubRouter) Leave(topic string) {
 	for p := range gmap {
 		gs.logger.Debug("LEAVE: Remove mesh link to peer in topic", "peer", p, "topic", topic)
 		gs.tracer.Prune(p, topic)
+		gs.meshPruned(p, topic)
 		gs.sendPrune(p, topic, true)
 		// Add a backoff to this peer to prevent us from eagerly
 		// re-grafting this peer into our mesh if we rejoin this
@@ -1721,6 +1727,7 @@ func (gs *GossipSubRouter) heartbeat() {
 		prunePeer := func(p peer.ID) {
 			gs.tracer.Prune(p, topic)
 			delete(peers, p)
+			gs.meshPruned(p, topic)
 			gs.addBackoff(p, topic, false)
 			topics := toprune[p]
 			toprune[p] = append(topics, topic)
@@ -1730,6 +1737,7 @@ func (gs *GossipSubRouter) heartbeat() {
 			gs.logger.Debug("HEARTBEAT: Add mesh link to peer in topic", "peer", p, "topic", topic)
 			gs.tracer.Graft(p, topic)
 			peers[p] = struct{}{}
+			gs.meshGrafted(p, topic, GraftHeartbeat)
 			topics := tograft[p]
 			tograft[p] = append(topics, topic)
 		}
