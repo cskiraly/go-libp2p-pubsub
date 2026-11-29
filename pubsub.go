@@ -1131,6 +1131,7 @@ func (p *PubSub) onClosedIncomingStream(pid peer.ID, proto protocol.ID) {
 }
 
 func (p *PubSub) clearPeerFromTopicsState(pid peer.ID) {
+	watcher, _ := p.rt.(subscriptionWatcher)
 	for t, tmap := range p.topics {
 		if _, ok := tmap[pid]; ok {
 			delete(tmap, pid)
@@ -1138,6 +1139,9 @@ func (p *PubSub) clearPeerFromTopicsState(pid peer.ID) {
 				delete(p.topics, t)
 			}
 			p.notifyLeave(t, pid)
+			if watcher != nil {
+				watcher.peerSubscribed(pid, t, false)
+			}
 		}
 	}
 }

@@ -1,6 +1,7 @@
 package pubsub
 
 import (
+	"errors"
 	"fmt"
 	"slices"
 	"sync"
@@ -49,8 +50,8 @@ type RouterHooks interface {
 
 	// Subscribed is a change in p's subscription to topic, any topic, once the subscription
 	// filter has passed it: on when p subscribes and wasn't subscribed, off when p unsubscribes
-	// and was. Each change is reported, none coalesced. A peer's subscriptions end with PeerDown
-	// without a call here.
+	// and was, or when the router forgets p's subscriptions (its incoming stream closed, or it
+	// went down). Each change is reported, none coalesced.
 	Subscribed(p peer.ID, topic string, on bool)
 
 	// Grafted is p put in topic's mesh, once the router has committed it; cause says how.
@@ -134,19 +135,37 @@ type HookHandle struct {
 	posted  bool
 }
 
+// The reasons Send refuses an RPC. ErrQueueFull, a full queue, is the one that can pass.
+var (
+	ErrNoPeerQueue = errors.New("no send queue for the peer")
+	ErrRPCTooLarge = errors.New("rpc over the size limits")
+	ErrRPCQueued   = errors.New("rpc already queued with a receipt")
+)
+
 // Send queues rpc to p, after the RPCs queued before it, or ahead of the non-urgent ones where
-// urgent, and reports whether p's queue took it. It doesn't add gossipsub's pending control and
-// never splits rpc: one over the size limits, or to a peer with no queue, or to a full queue, is
-// refused. done, if not nil, is called once for an RPC the queue took, on the writer's goroutine,
-// with nil once the RPC is written to the stream, the write's error if it failed, or
-// ErrQueueClosed if the queue closed first. done must not block. When the PubSub itself shuts
-// down, done may not be called.
-func (h *HookHandle) Send(p peer.ID, rpc *RPC, urgent bool, done func(error)) bool {
+// urgent, and returns nil if p's queue took it. It doesn't add gossipsub's pending control and
+// never splits rpc. It refuses an RPC to a peer with no queue (ErrNoPeerQueue), one over the size
+// limits (ErrRPCTooLarge), and any RPC when the queue is full (ErrQueueFull).
+//
+// Send takes rpc: the caller must not change it or send it again, and a second Send of an RPC
+// that carries a receipt is refused (ErrRPCQueued). done, if not nil, is called once for an RPC
+// the queue took: with nil once it is written to the stream, or with the write's error, on the
+// writer's goroutine; or with ErrQueueClosed if the queue closed first, on the event loop, while
+// the router closes the queue. done must not block or call the PubSub. When the PubSub shuts
+// down, done may not be called; Done says when it has.
+func (h *HookHandle) Send(p peer.ID, rpc *RPC, urgent bool, done func(error)) error {
 	gs := h.gs
+	if rpc.done != nil {
+		return ErrRPCQueued
+	}
 	q, ok := gs.p.peers[p]
-	if !ok || rpc.exceedsSizeLimits(gs.p.maxMessageSize, gs.p.maxControlMessageSize) {
+	if !ok {
 		gs.tracer.DropRPC(rpc, p)
-		return false
+		return ErrNoPeerQueue
+	}
+	if rpc.exceedsSizeLimits(gs.p.maxMessageSize, gs.p.maxControlMessageSize) {
+		gs.tracer.DropRPC(rpc, p)
+		return ErrRPCTooLarge
 	}
 	rpc.done = done
 	var err error
@@ -158,11 +177,15 @@ func (h *HookHandle) Send(p peer.ID, rpc *RPC, urgent bool, done func(error)) bo
 	if err != nil {
 		rpc.done = nil
 		gs.tracer.DropRPC(rpc, p)
-		return false
+		return err
 	}
 	gs.tracer.SendRPC(rpc, p)
-	return true
+	return nil
 }
+
+// Done is closed once the PubSub has shut down: no hook runs after it, and no function given to
+// Do runs.
+func (h *HookHandle) Done() <-chan struct{} { return h.gs.p.ctx.Done() }
 
 // Mesh is topic's mesh: its peers, in no order. It never includes fanout peers.
 func (h *HookHandle) Mesh(topic string) []peer.ID {

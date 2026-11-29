@@ -133,9 +133,14 @@ func onLoop(h *HookHandle, f func()) {
 
 // send has h send rpc to p from its loop, and returns whether the queue took it.
 func send(h *HookHandle, p peer.ID, rpc *RPC, done func(error)) bool {
-	var ok bool
-	onLoop(h, func() { ok = h.Send(p, rpc, false, done) })
-	return ok
+	return sendErr(h, p, rpc, done) == nil
+}
+
+// sendErr is send's error.
+func sendErr(h *HookHandle, p peer.ID, rpc *RPC, done func(error)) error {
+	var err error
+	onLoop(h, func() { err = h.Send(p, rpc, false, done) })
+	return err
 }
 
 // want and have are control ids of the shapes the hooks in these tests take.
@@ -381,14 +386,18 @@ func TestHooksSend(t *testing.T) {
 				Idontwant: []*pb.ControlIDontWant{{MessageIDs: []string{id}}},
 			}}}
 		}
-		if !send(h, hosts[0].ID(), probe("probe"), done) {
+		sent := probe("probe")
+		if !send(h, hosts[0].ID(), sent, done) {
 			t.Fatal("B's queue to A refused the RPC")
 		}
-		if send(h, peer.ID("nobody"), probe("lost"), done) {
-			t.Fatal("Send to a peer with no queue was taken")
+		if err := sendErr(h, hosts[0].ID(), sent, done); err != ErrRPCQueued {
+			t.Fatalf("a second Send of the same RPC: %v, want ErrRPCQueued", err)
 		}
-		if send(h, hosts[0].ID(), probe(strings.Repeat("z", 2<<20)), done) {
-			t.Fatal("Send of an RPC over the size limit was taken")
+		if err := sendErr(h, peer.ID("nobody"), probe("lost"), done); err != ErrNoPeerQueue {
+			t.Fatalf("Send to a peer with no queue: %v, want ErrNoPeerQueue", err)
+		}
+		if err := sendErr(h, hosts[0].ID(), probe(strings.Repeat("z", 2<<20)), done); err != ErrRPCTooLarge {
+			t.Fatalf("Send of an RPC over the size limit: %v, want ErrRPCTooLarge", err)
 		}
 		select {
 		case <-got:
