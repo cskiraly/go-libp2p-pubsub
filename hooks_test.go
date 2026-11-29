@@ -521,7 +521,7 @@ func TestHooksOwnSubscription(t *testing.T) {
 		if subscribedNow() {
 			t.Fatal("subscribed to t before subscribing")
 		}
-		_, subs := subscribed(t, "t", ps)
+		tops, subs := subscribed(t, "t", ps)
 		if !subscribedNow() {
 			t.Fatal("not subscribed to t after subscribing")
 		}
@@ -529,6 +529,18 @@ func TestHooksOwnSubscription(t *testing.T) {
 		time.Sleep(10 * time.Millisecond)
 		if subscribedNow() {
 			t.Fatal("still subscribed to t after cancelling")
+		}
+		cancelRelay, err := tops[0].Relay()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !subscribedNow() {
+			t.Fatal("not subscribed to t while relaying it")
+		}
+		cancelRelay()
+		time.Sleep(10 * time.Millisecond)
+		if subscribedNow() {
+			t.Fatal("still subscribed to t after the relay's end")
 		}
 	})
 }
