@@ -228,6 +228,12 @@ func (h *HookHandle) Unwanted(p peer.ID, id string) bool {
 	return ok
 }
 
+// Subscribed reports whether the node subscribes to topic or relays it: whether gossipsub has
+// joined topic for the node's own sake.
+func (h *HookHandle) Subscribed(topic string) bool {
+	return len(h.gs.p.mySubs[topic]) > 0 || h.gs.p.myRelays[topic] > 0
+}
+
 // Do runs f on the router's event loop, after the functions given to Do before it. It never
 // blocks, and may be called from any goroutine other than the loop's. Once Done is closed, f is
 // dropped and never runs.

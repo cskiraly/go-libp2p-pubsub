@@ -505,6 +505,34 @@ func TestHooksHeartbeatDo(t *testing.T) {
 	})
 }
 
+// HookHandle.Subscribed follows the node's own subscription to a topic.
+func TestHooksOwnSubscription(t *testing.T) {
+	synctestTest(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		hosts := getDefaultHosts(t, 1)
+		hb := &recHooks{}
+		ps := getGossipsub(ctx, hosts[0], WithRouterHooks(hb))
+		h := hb.handle()
+		subscribedNow := func() (on bool) {
+			onLoop(h, func() { on = h.Subscribed("t") })
+			return on
+		}
+		if subscribedNow() {
+			t.Fatal("subscribed to t before subscribing")
+		}
+		_, subs := subscribed(t, "t", ps)
+		if !subscribedNow() {
+			t.Fatal("not subscribed to t after subscribing")
+		}
+		subs[0].Cancel()
+		time.Sleep(10 * time.Millisecond)
+		if subscribedNow() {
+			t.Fatal("still subscribed to t after cancelling")
+		}
+	})
+}
+
 // Subscribed reports each peer's subscription change once, and Peers follows it.
 func TestHooksSubscribed(t *testing.T) {
 	synctestTest(t, func(t *testing.T) {
