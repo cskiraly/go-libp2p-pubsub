@@ -591,6 +591,7 @@ type GossipSubRouter struct {
 	logger     *slog.Logger
 	peers      map[peer.ID]protocol.ID // peer protocols
 	extensions *extensionsState
+	hooks      RouterHooks // nil: none (WithRouterHooks)
 
 	direct       map[peer.ID]struct{}             // direct peers
 	mesh         map[string]map[peer.ID]struct{}  // topic meshes
@@ -679,6 +680,10 @@ func (gs *GossipSubRouter) Attach(p *PubSub) {
 
 	// start using the same msg ID function as PubSub for caching messages.
 	gs.mcache.SetMsgIdFn(p.idGen.ID)
+
+	if gs.hooks != nil {
+		gs.hooks.Attach(&HookHandle{gs: gs})
+	}
 
 	// start the heartbeat
 	go gs.heartbeatTimer()
@@ -792,6 +797,9 @@ loop:
 	if gs.feature(GossipSubFeatureExtensions, proto) {
 		helloPacket = gs.extensions.OnNewOutboundStream(p, helloPacket)
 	}
+	if gs.hooks != nil {
+		gs.hooks.PeerUp(p, proto)
+	}
 	return helloPacket
 }
 
@@ -812,6 +820,9 @@ func (gs *GossipSubRouter) OnClosedOutboundStream(p peer.ID) {
 	delete(gs.control, p)
 	delete(gs.outbound, p)
 	delete(gs.unwanted, p)
+	if gs.hooks != nil {
+		gs.hooks.PeerDown(p)
+	}
 }
 
 func (gs *GossipSubRouter) EnoughPeers(topic string, suggested int) bool {
@@ -921,10 +932,20 @@ func (gs *GossipSubRouter) HandleRPC(rpc *RPC) {
 		return
 	}
 
+	// The hooks see each kind of entry in its phase, ahead of gossipsub's handler of the kind.
+	if gs.hooks != nil && len(ctl.Ihave) > 0 {
+		ctl.Ihave = gs.hooks.Offers(rpc.from, ctl.Ihave)
+	}
 	iwant := gs.handleIHave(rpc.from, ctl)
+	if gs.hooks != nil && len(ctl.Iwant) > 0 {
+		ctl.Iwant = gs.hooks.Asks(rpc.from, ctl.Iwant)
+	}
 	iWantResponses := gs.handleIWant(rpc.from, ctl)
 	prune := gs.handleGraft(rpc.from, ctl)
 	gs.handlePrune(rpc.from, ctl)
+	if gs.hooks != nil && len(ctl.Idontwant) > 0 {
+		ctl.Idontwant = gs.hooks.Holdings(rpc.from, ctl.Idontwant)
+	}
 	gs.handleIDontWant(rpc.from, ctl)
 
 	if len(iwant) == 0 && len(iWantResponses) == 0 && len(prune) == 0 {
@@ -1351,6 +1372,9 @@ func (gs *GossipSubRouter) Publish(msg *Message) {
 
 func (gs *GossipSubRouter) rpcs(msg *Message) iter.Seq2[peer.ID, *RPC] {
 	return func(yield func(peer.ID, *RPC) bool) {
+		if gs.claimed(msg.GetTopic()) {
+			return // the hooks forward their topics
+		}
 		gs.mcache.Put(msg)
 
 		from := msg.ReceivedFrom
@@ -1670,6 +1694,10 @@ func (gs *GossipSubRouter) heartbeat() {
 
 	// clean up IDONTWANT counters
 	gs.clearIDontWantCounters()
+
+	if gs.hooks != nil {
+		gs.hooks.Heartbeat()
+	}
 
 	// apply IWANT request penalties
 	gs.applyIwantPenalties()
@@ -2037,6 +2065,9 @@ func (gs *GossipSubRouter) sendGraftPrune(tograft, toprune map[peer.ID][]string,
 // emitGossip emits IHAVE gossip advertising items in the message cache window
 // of this topic.
 func (gs *GossipSubRouter) emitGossip(topic string, exclude map[peer.ID]struct{}) {
+	if gs.claimed(topic) {
+		return // the hooks gossip their topics
+	}
 	mids := gs.mcache.GetGossipIDs(topic)
 
 	// Send gossip to GossipFactor peers above threshold, with a minimum of D_lazy.

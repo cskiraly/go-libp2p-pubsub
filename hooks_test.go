@@ -1,0 +1,436 @@
+package pubsub
+
+import (
+	"context"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	pb "github.com/libp2p/go-libp2p-pubsub/pb"
+
+	"github.com/libp2p/go-libp2p/core/peer"
+	"github.com/libp2p/go-libp2p/core/protocol"
+)
+
+// recHooks records what the router hands its hooks. It claims the topics in topics, and takes the
+// control ids that start with one of takes; the rest go back to the router.
+type recHooks struct {
+	NopHooks
+	topics map[string]bool
+	takes  []string
+
+	mu       sync.Mutex
+	h        *HookHandle
+	msgs     []recMsg
+	offers   []string
+	asks     []string
+	holdings []string
+	up, down []peer.ID
+	beats    int
+}
+
+type recMsg struct {
+	from peer.ID
+	data string
+}
+
+func (r *recHooks) Attach(h *HookHandle)     { r.mu.Lock(); r.h = h; r.mu.Unlock() }
+func (r *recHooks) Claims(topic string) bool { return r.topics[topic] }
+
+func (r *recHooks) Message(from peer.ID, msg *pb.Message) {
+	r.mu.Lock()
+	r.msgs = append(r.msgs, recMsg{from, string(msg.GetData())})
+	r.mu.Unlock()
+}
+
+// take moves the ids of ids that r takes into *got and returns the rest.
+func (r *recHooks) take(got *[]string, ids []string) []string {
+	rest := ids[:0:0]
+	for _, id := range ids {
+		taken := false
+		for _, pre := range r.takes {
+			if strings.HasPrefix(id, pre) {
+				taken = true
+			}
+		}
+		if taken {
+			r.mu.Lock()
+			*got = append(*got, id)
+			r.mu.Unlock()
+		} else {
+			rest = append(rest, id)
+		}
+	}
+	return rest
+}
+
+func (r *recHooks) Offers(_ peer.ID, ihave []*pb.ControlIHave) []*pb.ControlIHave {
+	for _, e := range ihave {
+		e.MessageIDs = r.take(&r.offers, e.MessageIDs)
+	}
+	return ihave
+}
+
+func (r *recHooks) Asks(_ peer.ID, iwant []*pb.ControlIWant) []*pb.ControlIWant {
+	for _, e := range iwant {
+		e.MessageIDs = r.take(&r.asks, e.MessageIDs)
+	}
+	return iwant
+}
+
+func (r *recHooks) Holdings(_ peer.ID, idontwant []*pb.ControlIDontWant) []*pb.ControlIDontWant {
+	for _, e := range idontwant {
+		e.MessageIDs = r.take(&r.holdings, e.MessageIDs)
+	}
+	return idontwant
+}
+
+func (r *recHooks) PeerUp(p peer.ID, _ protocol.ID) {
+	r.mu.Lock()
+	r.up = append(r.up, p)
+	r.mu.Unlock()
+}
+func (r *recHooks) PeerDown(p peer.ID) { r.mu.Lock(); r.down = append(r.down, p); r.mu.Unlock() }
+func (r *recHooks) Heartbeat()         { r.mu.Lock(); r.beats++; r.mu.Unlock() }
+
+// handle is r's router handle.
+func (r *recHooks) handle() *HookHandle { r.mu.Lock(); defer r.mu.Unlock(); return r.h }
+
+// onLoop runs f on h's router loop and waits for it.
+func onLoop(h *HookHandle, f func()) {
+	ran := make(chan struct{})
+	h.Do(func() { f(); close(ran) })
+	<-ran
+}
+
+// send has h send rpc to p from its loop, and returns whether the queue took it.
+func send(h *HookHandle, p peer.ID, rpc *RPC, done func(error)) bool {
+	var ok bool
+	onLoop(h, func() { ok = h.Send(p, rpc, false, done) })
+	return ok
+}
+
+// want and have are control ids of the shapes the hooks in these tests take.
+var (
+	wantID = "WANT\x04" + strings.Repeat("g", 32) + "\x05\x00\x00\x00\x00\x00"
+	haveID = "HAVE\x04" + strings.Repeat("g", 32) + "\x00\x01"
+	have1  = "HAVE\x01" + strings.Repeat("g", 32) + "\x00\x01"
+)
+
+// subscribed has each of psubs join and subscribe to topic.
+func subscribed(t *testing.T, topic string, psubs ...*PubSub) ([]*Topic, []*Subscription) {
+	var tops []*Topic
+	var subs []*Subscription
+	for _, ps := range psubs {
+		tp, err := ps.Join(topic)
+		if err != nil {
+			t.Fatal(err)
+		}
+		sub, err := tp.Subscribe()
+		if err != nil {
+			t.Fatal(err)
+		}
+		tops = append(tops, tp)
+		subs = append(subs, sub)
+	}
+	return tops, subs
+}
+
+// The IWANT phase hands the hooks their asks; the stock handler answers the rest.
+func TestHooksAsks(t *testing.T) {
+	synctestTest(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		hosts := getDefaultHosts(t, 2)
+		ha := &recHooks{}
+		hb := &recHooks{takes: []string{"WANT\x04"}}
+		var mu sync.Mutex
+		var fromB []string // messages A received from B
+		a := getGossipsub(ctx, hosts[0], WithRouterHooks(ha), WithRawTracer(&mockRawTracer{
+			onRecvRPC: func(rpc *RPC) {
+				if rpc.from != hosts[1].ID() {
+					return
+				}
+				mu.Lock()
+				for _, m := range rpc.GetPublish() {
+					fromB = append(fromB, string(m.GetData()))
+				}
+				mu.Unlock()
+			},
+		}))
+		b := getGossipsub(ctx, hosts[1], WithRouterHooks(hb))
+		connect(t, hosts[0], hosts[1])
+		tops, subs := subscribed(t, "t", a, b)
+		time.Sleep(2 * time.Second)
+
+		if err := tops[0].Publish(ctx, []byte("m1")); err != nil {
+			t.Fatal(err)
+		}
+		m1, err := subs[1].Next(ctx) // B has m1, from A
+		if err != nil {
+			t.Fatal(err)
+		}
+		ok := send(ha.handle(), hosts[1].ID(), &RPC{RPC: pb.RPC{Control: &pb.ControlMessage{
+			Iwant: []*pb.ControlIWant{{MessageIDs: []string{wantID, m1.ID}}},
+		}}}, nil)
+		if !ok {
+			t.Fatal("A's queue to B refused the IWANT")
+		}
+		time.Sleep(time.Second)
+
+		hb.mu.Lock()
+		asks := append([]string(nil), hb.asks...)
+		hb.mu.Unlock()
+		if len(asks) != 1 || asks[0] != wantID {
+			t.Fatalf("B's Asks got %q, want exactly the WANT id", asks)
+		}
+		mu.Lock()
+		defer mu.Unlock()
+		if len(fromB) != 1 || fromB[0] != "m1" {
+			t.Fatalf("A received %q from B, want exactly m1 (the stock answer)", fromB)
+		}
+	})
+}
+
+// The IDONTWANT and IHAVE phases hand the hooks their holdings and offers; the stock
+// handlers keep the rest, and ask for nothing the hooks took.
+func TestHooksHoldingsOffers(t *testing.T) {
+	synctestTest(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		hosts := getDefaultHosts(t, 2)
+		ha := &recHooks{}
+		hb := &recHooks{takes: []string{"HAVE\x04", "HAVE\x01"}}
+		var mu sync.Mutex
+		var asked []string // ids B asked A for
+		a := getGossipsub(ctx, hosts[0], WithRouterHooks(ha), WithRawTracer(&mockRawTracer{
+			onRecvRPC: func(rpc *RPC) {
+				mu.Lock()
+				for _, w := range rpc.GetControl().GetIwant() {
+					asked = append(asked, w.GetMessageIDs()...)
+				}
+				mu.Unlock()
+			},
+		}))
+		b := getGossipsub(ctx, hosts[1], WithRouterHooks(hb))
+		connect(t, hosts[0], hosts[1])
+		subscribed(t, "t", a, b)
+		time.Sleep(2 * time.Second)
+
+		B := hosts[1].ID()
+		if !send(ha.handle(), B, &RPC{RPC: pb.RPC{Control: &pb.ControlMessage{
+			Idontwant: []*pb.ControlIDontWant{{MessageIDs: []string{haveID, "m2"}}},
+			Ihave:     []*pb.ControlIHave{{TopicID: strPtr("t"), MessageIDs: []string{have1}}},
+		}}}, nil) {
+			t.Fatal("A's queue to B refused the RPC")
+		}
+		time.Sleep(time.Second)
+
+		var unwantedM2, unwantedHave bool
+		h := hb.handle()
+		onLoop(h, func() {
+			unwantedM2 = h.Unwanted(hosts[0].ID(), "m2")
+			unwantedHave = h.Unwanted(hosts[0].ID(), haveID)
+		})
+		hb.mu.Lock()
+		holdings, offers := append([]string(nil), hb.holdings...), append([]string(nil), hb.offers...)
+		hb.mu.Unlock()
+		if len(holdings) != 1 || holdings[0] != haveID {
+			t.Fatalf("B's Holdings got %q, want exactly the HAVE id", holdings)
+		}
+		if !unwantedM2 || unwantedHave {
+			t.Fatalf("B's unwanted ids from A: m2 %v, the HAVE id %v; want true, false", unwantedM2, unwantedHave)
+		}
+		if len(offers) != 1 || offers[0] != have1 {
+			t.Fatalf("B's Offers got %q, want exactly the version 1 HAVE id", offers)
+		}
+		mu.Lock()
+		defer mu.Unlock()
+		if len(asked) != 0 {
+			t.Fatalf("B asked A for %q, want nothing", asked)
+		}
+	})
+}
+
+// A claimed topic's messages go to the hooks, and gossipsub doesn't forward them.
+func TestHooksClaimedNotForwarded(t *testing.T) {
+	synctestTest(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		hosts := getDefaultHosts(t, 3)
+		hb := &recHooks{topics: map[string]bool{"t": true}}
+		a := getGossipsub(ctx, hosts[0])
+		b := getGossipsub(ctx, hosts[1], WithRouterHooks(hb))
+		c := getGossipsub(ctx, hosts[2])
+		connect(t, hosts[0], hosts[1])
+		connect(t, hosts[1], hosts[2])
+		tops, subs := subscribed(t, "t", a, b, c)
+		time.Sleep(2 * time.Second)
+
+		if err := tops[0].Publish(ctx, []byte("x")); err != nil {
+			t.Fatal(err)
+		}
+		for i, sub := range subs[1:] {
+			wctx, wcancel := context.WithTimeout(ctx, 2*time.Second)
+			m, err := sub.Next(wctx)
+			wcancel()
+			if err == nil {
+				t.Fatalf("host %d's subscription got %q, want nothing", i+1, m.GetData())
+			}
+		}
+		hb.mu.Lock()
+		defer hb.mu.Unlock()
+		if len(hb.msgs) != 1 || hb.msgs[0] != (recMsg{hosts[0].ID(), "x"}) {
+			t.Fatalf("B's Message got %v, want x from A once", hb.msgs)
+		}
+	})
+}
+
+// A claimed topic's message reaches the hooks on a node not subscribed to the topic:
+// here the answer to an IWANT the node sent.
+func TestHooksClaimedUnsubscribed(t *testing.T) {
+	synctestTest(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		hosts := getDefaultHosts(t, 2)
+		hb := &recHooks{topics: map[string]bool{"t": true}}
+		a := getGossipsub(ctx, hosts[0])
+		getGossipsub(ctx, hosts[1], WithRouterHooks(hb))
+		connect(t, hosts[0], hosts[1])
+		tops, subs := subscribed(t, "t", a)
+		time.Sleep(2 * time.Second)
+
+		if err := tops[0].Publish(ctx, []byte("x")); err != nil {
+			t.Fatal(err)
+		}
+		x, err := subs[0].Next(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !send(hb.handle(), hosts[0].ID(), &RPC{RPC: pb.RPC{Control: &pb.ControlMessage{
+			Iwant: []*pb.ControlIWant{{MessageIDs: []string{x.ID}}},
+		}}}, nil) {
+			t.Fatal("B's queue to A refused the IWANT")
+		}
+		time.Sleep(time.Second)
+		hb.mu.Lock()
+		defer hb.mu.Unlock()
+		if len(hb.msgs) != 1 || hb.msgs[0] != (recMsg{hosts[0].ID(), "x"}) {
+			t.Fatalf("B's Message got %v, want x from A once", hb.msgs)
+		}
+	})
+}
+
+// Send's admission and receipt.
+func TestHooksSend(t *testing.T) {
+	synctestTest(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		hosts := getDefaultHosts(t, 2)
+		hb := &recHooks{}
+		got := make(chan struct{}, 4)
+		getGossipsub(ctx, hosts[0], WithRawTracer(&mockRawTracer{
+			onRecvRPC: func(rpc *RPC) {
+				for _, e := range rpc.GetControl().GetIdontwant() {
+					for _, id := range e.GetMessageIDs() {
+						if id == "probe" {
+							got <- struct{}{}
+						}
+					}
+				}
+			},
+		}))
+		getGossipsub(ctx, hosts[1], WithRouterHooks(hb))
+		connect(t, hosts[0], hosts[1])
+		time.Sleep(2 * time.Second)
+
+		h := hb.handle()
+		var mu sync.Mutex
+		var outcomes []error
+		done := func(err error) { mu.Lock(); outcomes = append(outcomes, err); mu.Unlock() }
+		probe := func(id string) *RPC {
+			return &RPC{RPC: pb.RPC{Control: &pb.ControlMessage{
+				Idontwant: []*pb.ControlIDontWant{{MessageIDs: []string{id}}},
+			}}}
+		}
+		if !send(h, hosts[0].ID(), probe("probe"), done) {
+			t.Fatal("B's queue to A refused the RPC")
+		}
+		if send(h, peer.ID("nobody"), probe("lost"), done) {
+			t.Fatal("Send to a peer with no queue was taken")
+		}
+		if send(h, hosts[0].ID(), probe(strings.Repeat("z", 2<<20)), done) {
+			t.Fatal("Send of an RPC over the size limit was taken")
+		}
+		select {
+		case <-got:
+		case <-time.After(5 * time.Second):
+			t.Fatal("A never received the RPC")
+		}
+		time.Sleep(time.Second)
+		mu.Lock()
+		defer mu.Unlock()
+		if len(outcomes) != 1 || outcomes[0] != nil {
+			t.Fatalf("done got %v, want one nil", outcomes)
+		}
+	})
+}
+
+// PeerUp and PeerDown, once each.
+func TestHooksPeerUpDown(t *testing.T) {
+	synctestTest(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		hosts := getDefaultHosts(t, 2)
+		hb := &recHooks{}
+		getGossipsub(ctx, hosts[0])
+		getGossipsub(ctx, hosts[1], WithRouterHooks(hb))
+		connect(t, hosts[0], hosts[1])
+		time.Sleep(2 * time.Second)
+		if err := hosts[1].Network().ClosePeer(hosts[0].ID()); err != nil {
+			t.Fatal(err)
+		}
+		time.Sleep(2 * time.Second)
+		hb.mu.Lock()
+		defer hb.mu.Unlock()
+		A := hosts[0].ID()
+		if len(hb.up) != 1 || hb.up[0] != A || len(hb.down) != 1 || hb.down[0] != A {
+			t.Fatalf("PeerUp %v, PeerDown %v; want A once each", hb.up, hb.down)
+		}
+	})
+}
+
+// Heartbeat runs at each heartbeat, and Do keeps its calls' order.
+func TestHooksHeartbeatDo(t *testing.T) {
+	synctestTest(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		hosts := getDefaultHosts(t, 1)
+		hb := &recHooks{}
+		getGossipsub(ctx, hosts[0], WithRouterHooks(hb))
+		time.Sleep(3500 * time.Millisecond) // first beat at 100 ms, then one a second
+		hb.mu.Lock()
+		beats := hb.beats
+		hb.mu.Unlock()
+		if beats < 3 || beats > 4 {
+			t.Fatalf("%d heartbeats in 3.5 s, want 3 or 4", beats)
+		}
+
+		h := hb.handle()
+		const n = 200
+		var order []int
+		for i := range n {
+			h.Do(func() { order = append(order, i) })
+		}
+		onLoop(h, func() {})
+		if len(order) != n {
+			t.Fatalf("%d of %d calls ran", len(order), n)
+		}
+		for i, v := range order {
+			if v != i {
+				t.Fatalf("call %d ran as %d: Do lost the order", v, i)
+			}
+		}
+	})
+}

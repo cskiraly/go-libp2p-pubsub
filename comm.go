@@ -270,6 +270,9 @@ func (p *PubSub) handleSendingMessages(ctx context.Context, s network.Stream, ou
 		}
 
 		err = writeRpc(rpc)
+		if rpc.done != nil {
+			rpc.done(err)
+		}
 		if err != nil {
 			s.Reset()
 			p.logger.Debug("error writing message to peer", "peer", s.Conn().RemotePeer(), "err", err)

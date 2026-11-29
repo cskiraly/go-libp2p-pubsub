@@ -139,9 +139,19 @@ func (q *rpcQueue) Pop(ctx context.Context) (*RPC, error) {
 
 func (q *rpcQueue) Close() {
 	q.queueMu.Lock()
-	defer q.queueMu.Unlock()
-
 	q.closed = true
 	q.dataAvailable.Broadcast()
 	q.spaceAvailable.Broadcast()
+	// The RPCs left, whose sender asked for the outcome, are told the queue closed, outside the
+	// lock.
+	var dropped []*RPC
+	for q.queue.Len() > 0 {
+		if rpc := q.queue.Pop(); rpc.done != nil {
+			dropped = append(dropped, rpc)
+		}
+	}
+	q.queueMu.Unlock()
+	for _, rpc := range dropped {
+		rpc.done(ErrQueueClosed)
+	}
 }

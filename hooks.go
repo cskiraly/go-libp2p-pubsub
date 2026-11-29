@@ -1,0 +1,190 @@
+package pubsub
+
+import (
+	"fmt"
+	"slices"
+	"sync"
+
+	pb "github.com/libp2p/go-libp2p-pubsub/pb"
+
+	"github.com/libp2p/go-libp2p/core/peer"
+	"github.com/libp2p/go-libp2p/core/protocol"
+)
+
+// RouterHooks lets a protocol carried on gossipsub's wire run the topics it claims, with
+// gossipsub's subscriptions, mesh, scoring and transport underneath.
+//
+// For a claimed topic, gossipsub keeps the subscription and the mesh with their upkeep, and hands
+// every message it receives to Message, before the subscription check and the seen cache. It
+// neither validates, caches, forwards nor gossips those messages: that is the hooks' work. The
+// hooks also see the control entries of every frame in gossipsub's own phases, and send through
+// the router with a receipt (HookHandle.Send).
+//
+// Every method runs on the router's event loop and must not block. Embed NopHooks to implement
+// only some of them.
+type RouterHooks interface {
+	// Attach gives the hooks the router's handle, once, before any other call.
+	Attach(h *HookHandle)
+	// Claims reports whether the hooks run topic. It must give the same answer for a topic each
+	// time it is asked.
+	Claims(topic string) bool
+	// Message is a message on a claimed topic, as from sent it, whether or not the node
+	// subscribes to the topic. A peer the router throttles or graylists has its messages dropped
+	// before this.
+	Message(from peer.ID, msg *pb.Message)
+
+	// Offers, Asks and Holdings see a frame's control entries in the phase where gossipsub
+	// handles their kind: IHAVE first, then IWANT, then GRAFT and PRUNE, then IDONTWANT. Each
+	// returns the entries gossipsub should still handle; the slice and the entries it is given
+	// may be reused for that.
+	Offers(from peer.ID, ihave []*pb.ControlIHave) []*pb.ControlIHave
+	Asks(from peer.ID, iwant []*pb.ControlIWant) []*pb.ControlIWant
+	Holdings(from peer.ID, idontwant []*pb.ControlIDontWant) []*pb.ControlIDontWant
+
+	// PeerUp is p's outgoing stream up, with the protocol it speaks: from now on HookHandle.Send
+	// can queue to p. PeerDown is the stream closed: p's queue is gone, and every RPC still in it
+	// was reported dropped.
+	PeerUp(p peer.ID, proto protocol.ID)
+	PeerDown(p peer.ID)
+
+	// Heartbeat runs at the start of each of gossipsub's heartbeats, before it maintains the
+	// mesh and emits gossip.
+	Heartbeat()
+}
+
+// NopHooks is a RouterHooks that claims nothing and hands every entry back. Embed it in a type
+// that implements only some hooks.
+type NopHooks struct{}
+
+func (NopHooks) Attach(*HookHandle)           {}
+func (NopHooks) Claims(string) bool           { return false }
+func (NopHooks) Message(peer.ID, *pb.Message) {}
+func (NopHooks) Offers(_ peer.ID, ihave []*pb.ControlIHave) []*pb.ControlIHave {
+	return ihave
+}
+func (NopHooks) Asks(_ peer.ID, iwant []*pb.ControlIWant) []*pb.ControlIWant { return iwant }
+func (NopHooks) Holdings(_ peer.ID, idontwant []*pb.ControlIDontWant) []*pb.ControlIDontWant {
+	return idontwant
+}
+func (NopHooks) PeerUp(peer.ID, protocol.ID) {}
+func (NopHooks) PeerDown(peer.ID)            {}
+func (NopHooks) Heartbeat()                  {}
+
+// WithRouterHooks runs hooks in the gossipsub router.
+func WithRouterHooks(hooks RouterHooks) Option {
+	return func(ps *PubSub) error {
+		gs, ok := ps.rt.(*GossipSubRouter)
+		if !ok {
+			return fmt.Errorf("pubsub router is not gossipsub")
+		}
+		gs.hooks = hooks
+		return nil
+	}
+}
+
+// HookHandle is the router's side, as the hooks see it. Its methods run on the router's event
+// loop (from a hook, or from a function given to Do), except Do itself.
+type HookHandle struct {
+	gs *GossipSubRouter
+
+	mu      sync.Mutex
+	pending []func()
+	posted  bool
+}
+
+// Send queues rpc to p, after the RPCs queued before it, or ahead of the non-urgent ones where
+// urgent, and reports whether p's queue took it. It doesn't add gossipsub's pending control and
+// never splits rpc: one over the size limits, or to a peer with no queue, or to a full queue, is
+// refused. done, if not nil, is called once for an RPC the queue took, on the writer's goroutine,
+// with nil once the RPC is written to the stream, the write's error if it failed, or
+// ErrQueueClosed if the queue closed first. done must not block. When the PubSub itself shuts
+// down, done may not be called.
+func (h *HookHandle) Send(p peer.ID, rpc *RPC, urgent bool, done func(error)) bool {
+	gs := h.gs
+	q, ok := gs.p.peers[p]
+	if !ok || rpc.exceedsSizeLimits(gs.p.maxMessageSize, gs.p.maxControlMessageSize) {
+		gs.tracer.DropRPC(rpc, p)
+		return false
+	}
+	rpc.done = done
+	var err error
+	if urgent {
+		err = q.UrgentPush(rpc, false)
+	} else {
+		err = q.Push(rpc, false)
+	}
+	if err != nil {
+		rpc.done = nil
+		gs.tracer.DropRPC(rpc, p)
+		return false
+	}
+	gs.tracer.SendRPC(rpc, p)
+	return true
+}
+
+// Mesh is topic's mesh: its peers, in no order. It never includes fanout peers.
+func (h *HookHandle) Mesh(topic string) []peer.ID {
+	m := h.gs.mesh[topic]
+	out := make([]peer.ID, 0, len(m))
+	for p := range m {
+		out = append(out, p)
+	}
+	slices.Sort(out)
+	return out
+}
+
+// Unwanted reports whether p sent an IDONTWANT for id that gossipsub still keeps.
+func (h *HookHandle) Unwanted(p peer.ID, id string) bool {
+	_, ok := h.gs.unwanted[p][computeChecksum(id)]
+	return ok
+}
+
+// Do runs f on the router's event loop, after the functions given to Do before it. It never
+// blocks, and may be called from any goroutine other than the loop's. Once the PubSub has shut
+// down, f doesn't run.
+func (h *HookHandle) Do(f func()) {
+	h.mu.Lock()
+	h.pending = append(h.pending, f)
+	post := !h.posted
+	h.posted = true
+	h.mu.Unlock()
+	if !post {
+		return
+	}
+	go func() {
+		select {
+		case h.gs.p.eval <- h.run:
+		case <-h.gs.p.ctx.Done():
+		}
+	}()
+}
+
+// run runs the functions given to Do so far, in order. The loop's.
+func (h *HookHandle) run() {
+	h.mu.Lock()
+	fs := h.pending
+	h.pending, h.posted = nil, false
+	h.mu.Unlock()
+	for _, f := range fs {
+		f()
+	}
+}
+
+// claimed reports whether the hooks run topic.
+func (gs *GossipSubRouter) claimed(topic string) bool {
+	return gs.hooks != nil && gs.hooks.Claims(topic)
+}
+
+// claimMessage hands msg to the hooks if they run its topic, and reports whether it did.
+func (gs *GossipSubRouter) claimMessage(from peer.ID, msg *pb.Message) bool {
+	if !gs.claimed(msg.GetTopic()) {
+		return false
+	}
+	gs.hooks.Message(from, msg)
+	return true
+}
+
+// messageClaimer is a router whose hooks may take messages before the subscription check.
+type messageClaimer interface {
+	claimMessage(from peer.ID, msg *pb.Message) bool
+}

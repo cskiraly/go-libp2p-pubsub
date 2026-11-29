@@ -311,6 +311,8 @@ type RPC struct {
 
 	// unexported on purpose, not sending this over the wire
 	from peer.ID
+	// done, if set, is told the outcome of the RPC's write (HookHandle.Send).
+	done func(error)
 }
 
 func (rpc *RPC) From() peer.ID {
@@ -1565,7 +1567,11 @@ func (p *PubSub) handleIncomingRPC(rpc *RPC) {
 
 	case AcceptAll:
 		var toPush []*Message
+		claimer, _ := p.rt.(messageClaimer)
 		for _, pmsg := range rpc.GetPublish() {
+			if claimer != nil && claimer.claimMessage(rpc.from, pmsg) {
+				continue // the router's hooks run the topic (RouterHooks)
+			}
 			if !(p.subscribedToMsg(pmsg) || p.canRelayMsg(pmsg)) {
 				p.logger.Debug("received message in topic we didn't subscribe to; ignoring message")
 				continue
