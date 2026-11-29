@@ -42,10 +42,14 @@ type RouterHooks interface {
 	Asks(from peer.ID, iwant []*pb.ControlIWant) []*pb.ControlIWant
 	Holdings(from peer.ID, idontwant []*pb.ControlIDontWant) []*pb.ControlIDontWant
 
-	// EndRPC is the end of an RPC from a peer: the router has handled it, and every Message,
-	// Offers, Asks and Holdings call it caused came before this one. A hook can treat what one RPC
-	// brought as a whole. An RPC the router drops before it handles any of it (from a graylisted
-	// peer, say) has no EndRPC.
+	// EndAsks and EndRPC mark two points in each RPC the router handles from a peer, in this order.
+	// EndAsks comes after its messages, IHAVEs and IWANTs, before the router handles its GRAFTs,
+	// PRUNEs and IDONTWANTs. EndRPC comes once the router has handled all of it. Every Message,
+	// Offers and Asks call an RPC causes comes before its EndAsks, and every Holdings call before
+	// its EndRPC, so a hook can treat what one RPC brought as a whole, in the order of gossipsub's
+	// phases. An RPC the router drops before it handles any of it (from a graylisted peer, say) has
+	// neither.
+	EndAsks(from peer.ID)
 	EndRPC(from peer.ID)
 
 	// PeerUp is p's outgoing stream up, with the protocol it speaks: from now on HookHandle.Send
@@ -86,6 +90,7 @@ func (NopHooks) Asks(_ peer.ID, iwant []*pb.ControlIWant) []*pb.ControlIWant { r
 func (NopHooks) Holdings(_ peer.ID, idontwant []*pb.ControlIDontWant) []*pb.ControlIDontWant {
 	return idontwant
 }
+func (NopHooks) EndAsks(peer.ID)                     {}
 func (NopHooks) EndRPC(peer.ID)                      {}
 func (NopHooks) PeerUp(peer.ID, protocol.ID)         {}
 func (NopHooks) PeerDown(peer.ID)                    {}

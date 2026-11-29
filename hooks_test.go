@@ -30,8 +30,8 @@ type recHooks struct {
 	beats    int
 	subs     []recSub
 	mesh     []recSub
-	// log is msg, offers, asks and holdings for each call that took something, and end at an
-	// RPC's end after one that did (took).
+	// log is msg, offers, asks and holdings for each call that took something, then mid at
+	// EndAsks and end at EndRPC for an RPC in which one did (took).
 	log  []string
 	took bool
 }
@@ -41,6 +41,14 @@ func (r *recHooks) note(kind string) {
 	r.mu.Lock()
 	r.log = append(r.log, kind)
 	r.took = true
+	r.mu.Unlock()
+}
+
+func (r *recHooks) EndAsks(peer.ID) {
+	r.mu.Lock()
+	if r.took {
+		r.log = append(r.log, "mid")
+	}
 	r.mu.Unlock()
 }
 
@@ -603,7 +611,8 @@ func TestHooksMesh(t *testing.T) {
 	})
 }
 
-// The router ends each RPC it handled with EndRPC, after every hook the RPC caused.
+// The router marks each RPC it handled with EndAsks after its messages, offers and asks, and with
+// EndRPC after its holdings.
 func TestHooksEndRPC(t *testing.T) {
 	synctestTest(t, func(t *testing.T) {
 		ctx, cancel := context.WithCancel(context.Background())
@@ -641,7 +650,7 @@ func TestHooksEndRPC(t *testing.T) {
 		hb.mu.Lock()
 		got := strings.Join(hb.log, " ")
 		hb.mu.Unlock()
-		if want := "msg offers asks holdings end msg end asks end"; got != want {
+		if want := "msg offers asks mid holdings end msg mid end asks mid end"; got != want {
 			t.Fatalf("B's hooks logged %q, want %q", got, want)
 		}
 	})

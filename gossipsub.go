@@ -932,6 +932,9 @@ func (gs *GossipSubRouter) HandleRPC(rpc *RPC) {
 
 	ctl := rpc.GetControl()
 	if ctl == nil {
+		if gs.hooks != nil {
+			gs.hooks.EndAsks(rpc.from)
+		}
 		return
 	}
 
@@ -944,6 +947,9 @@ func (gs *GossipSubRouter) HandleRPC(rpc *RPC) {
 		ctl.Iwant = gs.hooks.Asks(rpc.from, ctl.Iwant)
 	}
 	iWantResponses := gs.handleIWant(rpc.from, ctl)
+	if gs.hooks != nil {
+		gs.hooks.EndAsks(rpc.from)
+	}
 	prune := gs.handleGraft(rpc.from, ctl)
 	gs.handlePrune(rpc.from, ctl)
 	if gs.hooks != nil && len(ctl.Idontwant) > 0 {
