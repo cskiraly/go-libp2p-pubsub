@@ -183,9 +183,9 @@ func (h *HookHandle) Send(p peer.ID, rpc *RPC, urgent bool, done func(error)) er
 	return nil
 }
 
-// Done is closed when the PubSub's context ends. No function given to Do starts after it closes,
-// but the router's loop stops only after the event it is handling, so a hook, or a function given
-// to Do, that runs as Done closes may still be running.
+// Done is closed when the PubSub's context ends. It signals the shutdown, not its end: the router's
+// loop may still finish an event, or start one already pending, so a hook, or a function given to
+// Do, may run for a short while after Done closes. A hook must not free what it uses on Done.
 func (h *HookHandle) Done() <-chan struct{} { return h.gs.p.ctx.Done() }
 
 // Mesh is topic's mesh: its peers, in no order. It never includes fanout peers.
