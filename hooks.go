@@ -183,8 +183,9 @@ func (h *HookHandle) Send(p peer.ID, rpc *RPC, urgent bool, done func(error)) er
 	return nil
 }
 
-// Done is closed once the PubSub has shut down: no hook runs after it, and no function given to
-// Do runs.
+// Done is closed when the PubSub's context ends. No function given to Do starts after it closes,
+// but the router's loop stops only after the event it is handling, so a hook, or a function given
+// to Do, that runs as Done closes may still be running.
 func (h *HookHandle) Done() <-chan struct{} { return h.gs.p.ctx.Done() }
 
 // Mesh is topic's mesh: its peers, in no order. It never includes fanout peers.
@@ -216,9 +217,12 @@ func (h *HookHandle) Unwanted(p peer.ID, id string) bool {
 }
 
 // Do runs f on the router's event loop, after the functions given to Do before it. It never
-// blocks, and may be called from any goroutine other than the loop's. Once the PubSub has shut
-// down, f doesn't run.
+// blocks, and may be called from any goroutine other than the loop's. Once Done is closed, f is
+// dropped and never runs.
 func (h *HookHandle) Do(f func()) {
+	if h.gs.p.ctx.Err() != nil {
+		return
+	}
 	h.mu.Lock()
 	h.pending = append(h.pending, f)
 	post := !h.posted
@@ -235,13 +239,17 @@ func (h *HookHandle) Do(f func()) {
 	}()
 }
 
-// run runs the functions given to Do so far, in order. The loop's.
+// run runs the functions given to Do so far, in order, and drops those not started when Done
+// closes. The loop's.
 func (h *HookHandle) run() {
 	h.mu.Lock()
 	fs := h.pending
 	h.pending, h.posted = nil, false
 	h.mu.Unlock()
 	for _, f := range fs {
+		if h.gs.p.ctx.Err() != nil {
+			return
+		}
 		f()
 	}
 }
