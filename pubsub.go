@@ -1580,8 +1580,13 @@ func (p *PubSub) handleIncomingRPC(rpc *RPC) {
 		var toPush []*Message
 		claimer, _ := p.rt.(messageClaimer)
 		for _, pmsg := range rpc.GetPublish() {
-			if claimer != nil && claimer.claimMessage(rpc.from, pmsg) {
-				continue // the router's hooks run the topic (RouterHooks)
+			if claimer != nil && claimer.claimed(pmsg.GetTopic()) {
+				// The router's hooks run the topic (RouterHooks): they take the message once the
+				// checks before the seen cache pass it.
+				if p.vetMessage(&Message{Message: pmsg, ReceivedFrom: rpc.from}) {
+					claimer.claimMessage(rpc.from, pmsg)
+				}
+				continue
 			}
 			if !(p.subscribedToMsg(pmsg) || p.canRelayMsg(pmsg)) {
 				p.logger.Debug("received message in topic we didn't subscribe to; ignoring message")
@@ -1615,6 +1620,24 @@ func DefaultPeerFilter(pid peer.ID, topic string) bool {
 // shouldPush filters a message before validating and pushing it
 // It returns true if the message can be further validated and pushed
 func (p *PubSub) shouldPush(msg *Message) bool {
+	if !p.vetMessage(msg) {
+		return false
+	}
+
+	// have we already seen and validated this message?
+	id := p.idGen.ID(msg)
+	if p.seenMessage(id) {
+		p.tracer.DuplicateMessage(msg)
+		return false
+	}
+
+	return true
+}
+
+// vetMessage is shouldPush's checks before the seen cache: the blacklists, the signing policy, and
+// a message that claims to be the node's own. A message on a topic the router's hooks claim passes
+// them before the hooks take it.
+func (p *PubSub) vetMessage(msg *Message) bool {
 	src := msg.ReceivedFrom
 	// reject messages from blacklisted peers
 	if p.blacklist.Contains(src) {
@@ -1641,13 +1664,6 @@ func (p *PubSub) shouldPush(msg *Message) bool {
 	if peer.ID(msg.GetFrom()) == self && src != self {
 		p.logger.Debug("dropping message claiming to be from self but forwarded from peer", "peer", src)
 		p.tracer.RejectMessage(msg, RejectSelfOrigin)
-		return false
-	}
-
-	// have we already seen and validated this message?
-	id := p.idGen.ID(msg)
-	if p.seenMessage(id) {
-		p.tracer.DuplicateMessage(msg)
 		return false
 	}
 

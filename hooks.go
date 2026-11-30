@@ -32,7 +32,11 @@ type RouterHooks interface {
 	Claims(topic string) bool
 	// Message is a message on a claimed topic, as from sent it, whether or not the node
 	// subscribes to the topic. A peer the router throttles or graylists has its messages dropped
-	// before this.
+	// before this, and so is a message that gossipsub's checks before its seen cache refuse: one
+	// from or through a blacklisted peer, one the signing policy refuses (under StrictNoSign, one
+	// with a signature, a sequence number, a source or a key), and one that claims to be the
+	// node's own. Those checks report to the router's tracers, and charge the peer as gossipsub
+	// charges it for its own topics' messages.
 	Message(from peer.ID, msg *pb.Message)
 
 	// Offers, Asks and Holdings see a frame's control entries in the phase where gossipsub
@@ -247,6 +251,26 @@ func (h *HookHandle) Thresholds() PeerScoreThresholds {
 	}
 }
 
+// Validated is the hooks' verdict on msg, which from sent on a claimed topic and the hooks validated
+// as the first copy of its id. The router's tracers, its peer score among them, see it as they see a
+// message of gossipsub's own validation pipeline: ValidationAccept delivers it (a first delivery,
+// P2, and the mesh deliveries of the copies traced before), ValidationReject rejects it (an invalid
+// message, P4), and ValidationIgnore ignores it. Gossipsub neither delivers it to the topic's
+// subscribers nor forwards it: that stays the hooks' work.
+func (h *HookHandle) Validated(from peer.ID, msg *pb.Message, result ValidationResult) {
+	m := &Message{Message: msg, ReceivedFrom: from}
+	t := h.gs.p.tracer
+	t.ValidateMessage(m)
+	switch result {
+	case ValidationAccept:
+		t.DeliverMessage(m)
+	case ValidationReject:
+		t.RejectMessage(m, RejectValidationFailed)
+	case ValidationIgnore:
+		t.RejectMessage(m, RejectValidationIgnored)
+	}
+}
+
 // Unwanted reports whether p sent an IDONTWANT for id that gossipsub still keeps.
 func (h *HookHandle) Unwanted(p peer.ID, id string) bool {
 	_, ok := h.gs.unwanted[p][computeChecksum(id)]
@@ -302,18 +326,15 @@ func (gs *GossipSubRouter) claimed(topic string) bool {
 	return gs.hooks != nil && gs.hooks.Claims(topic)
 }
 
-// claimMessage hands msg to the hooks if they run its topic, and reports whether it did.
-func (gs *GossipSubRouter) claimMessage(from peer.ID, msg *pb.Message) bool {
-	if !gs.claimed(msg.GetTopic()) {
-		return false
-	}
+// claimMessage hands msg, on a topic the hooks run, to the hooks.
+func (gs *GossipSubRouter) claimMessage(from peer.ID, msg *pb.Message) {
 	gs.hooks.Message(from, msg)
-	return true
 }
 
 // messageClaimer is a router whose hooks may take messages before the subscription check.
 type messageClaimer interface {
-	claimMessage(from peer.ID, msg *pb.Message) bool
+	claimed(topic string) bool
+	claimMessage(from peer.ID, msg *pb.Message)
 }
 
 // peerSubscribed tells the hooks of a change in p's subscription to topic.

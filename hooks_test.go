@@ -771,8 +771,8 @@ func TestHooksEndRPC(t *testing.T) {
 		hosts := getDefaultHosts(t, 2)
 		ha := &recHooks{}
 		hb := &recHooks{topics: map[string]bool{"t": true}, takes: []string{"WANT\x04", "HAVE\x01", "HAVE\x04"}}
-		a := getGossipsub(ctx, hosts[0], WithRouterHooks(ha))
-		b := getGossipsub(ctx, hosts[1], WithRouterHooks(hb))
+		a := getGossipsub(ctx, hosts[0], WithRouterHooks(ha), unsigned())
+		b := getGossipsub(ctx, hosts[1], WithRouterHooks(hb), unsigned())
 		connect(t, hosts[0], hosts[1])
 		subscribed(t, "t", a, b)
 		time.Sleep(2 * time.Second)
@@ -803,6 +803,142 @@ func TestHooksEndRPC(t *testing.T) {
 		hb.mu.Unlock()
 		if want := "msg offers asks mid holdings end msg mid end asks mid end"; got != want {
 			t.Fatalf("B's hooks logged %q, want %q", got, want)
+		}
+	})
+}
+
+// unsigned is the signing policy of a network whose messages carry no signature and no source, as
+// Ethereum's: StrictNoSign with no author.
+func unsigned() Option {
+	return func(p *PubSub) error {
+		if err := WithMessageSignaturePolicy(StrictNoSign)(p); err != nil {
+			return err
+		}
+		return WithNoAuthor()(p)
+	}
+}
+
+// rejectTracer records the reasons of the rejections the router traces, and its deliveries.
+type rejectTracer struct {
+	mockRawTracer
+	mu        sync.Mutex
+	reasons   []string
+	delivered []string
+}
+
+func (r *rejectTracer) RejectMessage(msg *Message, reason string) {
+	r.mu.Lock()
+	r.reasons = append(r.reasons, string(msg.GetData())+":"+reason)
+	r.mu.Unlock()
+}
+
+func (r *rejectTracer) DeliverMessage(msg *Message) {
+	r.mu.Lock()
+	r.delivered = append(r.delivered, string(msg.GetData()))
+	r.mu.Unlock()
+}
+
+// A claimed topic's message passes gossipsub's checks before the seen cache on its way to the hooks:
+// under StrictNoSign, one with a sequence number or a signature is refused and traced, and a clean
+// one reaches the hooks.
+func TestHooksClaimedVetted(t *testing.T) {
+	synctestTest(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		hosts := getDefaultHosts(t, 2)
+		ha := &recHooks{}
+		hb := &recHooks{topics: map[string]bool{"t": true}}
+		tr := &rejectTracer{}
+		a := getGossipsub(ctx, hosts[0], WithRouterHooks(ha), unsigned())
+		b := getGossipsub(ctx, hosts[1], WithRouterHooks(hb), unsigned(), WithRawTracer(tr))
+		connect(t, hosts[0], hosts[1])
+		subscribed(t, "t", a, b)
+		time.Sleep(2 * time.Second)
+
+		topic := "t"
+		if !send(ha.handle(), hosts[1].ID(), &RPC{RPC: pb.RPC{Publish: []*pb.Message{
+			{Topic: &topic, Data: []byte("seqno"), Seqno: []byte{1}},
+			{Topic: &topic, Data: []byte("signed"), Signature: []byte{1}},
+			{Topic: &topic, Data: []byte("clean")},
+		}}}, nil) {
+			t.Fatal("A's queue to B refused the RPC")
+		}
+		time.Sleep(time.Second)
+
+		hb.mu.Lock()
+		msgs := append([]recMsg(nil), hb.msgs...)
+		hb.mu.Unlock()
+		if len(msgs) != 1 || msgs[0] != (recMsg{hosts[0].ID(), "clean"}) {
+			t.Fatalf("B's Message got %v, want the clean message from A once", msgs)
+		}
+		tr.mu.Lock()
+		defer tr.mu.Unlock()
+		want := []string{"seqno:" + RejectUnexpectedAuthInfo, "signed:" + RejectUnexpectedSignature}
+		if strings.Join(tr.reasons, " ") != strings.Join(want, " ") {
+			t.Fatalf("B traced the rejections %q, want %q", tr.reasons, want)
+		}
+	})
+}
+
+// Validated hands the hooks' verdict to the router's tracers and score: a reject is an invalid
+// message of the sender's (P4), an accept a first delivery (P2), an ignore neither.
+func TestHooksValidated(t *testing.T) {
+	synctestTest(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		hosts := getDefaultHosts(t, 2)
+		A := hosts[0].ID()
+		ha := &recHooks{}
+		hb := &recHooks{topics: map[string]bool{"t": true}}
+		tr := &rejectTracer{}
+		a := getGossipsub(ctx, hosts[0], WithRouterHooks(ha), unsigned())
+		b := getGossipsub(ctx, hosts[1], WithRouterHooks(hb), unsigned(), WithRawTracer(tr), WithPeerScore(
+			&PeerScoreParams{
+				AppSpecificScore: func(peer.ID) float64 { return 0 },
+				Topics: map[string]*TopicScoreParams{"t": {
+					TopicWeight:                    1,
+					TimeInMeshQuantum:              time.Second,
+					FirstMessageDeliveriesWeight:   1,
+					FirstMessageDeliveriesDecay:    0.5,
+					FirstMessageDeliveriesCap:      10,
+					InvalidMessageDeliveriesWeight: -1,
+					InvalidMessageDeliveriesDecay:  0.5,
+				}},
+				DecayInterval: time.Hour,
+				DecayToZero:   DefaultDecayToZero,
+			},
+			&PeerScoreThresholds{GossipThreshold: -10, PublishThreshold: -100, GraylistThreshold: -1000},
+		))
+		connect(t, hosts[0], hosts[1])
+		subscribed(t, "t", a, b)
+		time.Sleep(2 * time.Second)
+
+		topic := "t"
+		h := hb.handle()
+		score := func(data string, v ValidationResult) float64 {
+			var s float64
+			onLoop(h, func() {
+				h.Validated(A, &pb.Message{Topic: &topic, Data: []byte(data)}, v)
+				s = h.Score(A)
+			})
+			return s
+		}
+		if s := score("bad", ValidationReject); s != -1 {
+			t.Fatalf("A's score after a rejected message %v, want -1 (P4)", s)
+		}
+		if s := score("good", ValidationAccept); s != 0 {
+			t.Fatalf("A's score after an accepted message %v, want 0 (P4 -1, P2 +1)", s)
+		}
+		if s := score("dull", ValidationIgnore); s != 0 {
+			t.Fatalf("A's score after an ignored message %v, want 0", s)
+		}
+		tr.mu.Lock()
+		defer tr.mu.Unlock()
+		if got, want := strings.Join(tr.reasons, " "), "bad:"+RejectValidationFailed+" dull:"+RejectValidationIgnored; got != want {
+			t.Fatalf("B traced the rejections %q, want %q", got, want)
+		}
+		if len(tr.delivered) != 1 || tr.delivered[0] != "good" {
+			t.Fatalf("B traced the deliveries %q, want good", tr.delivered)
 		}
 	})
 }
