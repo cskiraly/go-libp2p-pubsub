@@ -38,7 +38,8 @@ type RouterHooks interface {
 	// Offers, Asks and Holdings see a frame's control entries in the phase where gossipsub
 	// handles their kind: IHAVE first, then IWANT, then GRAFT and PRUNE, then IDONTWANT. Each
 	// returns the entries gossipsub should still handle; the slice and the entries it is given
-	// may be reused for that.
+	// may be reused for that. The IHAVEs and IWANTs of a peer below the gossip threshold reach
+	// neither Offers nor Asks, as gossipsub's own handlers ignore them.
 	Offers(from peer.ID, ihave []*pb.ControlIHave) []*pb.ControlIHave
 	Asks(from peer.ID, iwant []*pb.ControlIWant) []*pb.ControlIWant
 	Holdings(from peer.ID, idontwant []*pb.ControlIDontWant) []*pb.ControlIDontWant
@@ -227,6 +228,23 @@ func (h *HookHandle) Peers(topic string) []peer.ID {
 // of and PeerDown hasn't since. Hooks that start after peers came up read their state here.
 func (h *HookHandle) Up() map[peer.ID]protocol.ID {
 	return maps.Clone(h.gs.peers)
+}
+
+// Score is p's score under the router's peer scoring, 0 without it.
+func (h *HookHandle) Score(p peer.ID) float64 { return h.gs.score.Score(p) }
+
+// Thresholds is the router's score thresholds (WithPeerScore), all 0 without peer scoring. The
+// router itself ignores the offers and asks of a peer below the gossip threshold, and every RPC of
+// one below the graylist threshold; the hooks apply the others where they choose peers.
+func (h *HookHandle) Thresholds() PeerScoreThresholds {
+	gs := h.gs
+	return PeerScoreThresholds{
+		GossipThreshold:             gs.gossipThreshold,
+		PublishThreshold:            gs.publishThreshold,
+		GraylistThreshold:           gs.graylistThreshold,
+		AcceptPXThreshold:           gs.acceptPXThreshold,
+		OpportunisticGraftThreshold: gs.opportunisticGraftThreshold,
+	}
 }
 
 // Unwanted reports whether p sent an IDONTWANT for id that gossipsub still keeps.

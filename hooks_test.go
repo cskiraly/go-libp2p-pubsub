@@ -507,6 +507,81 @@ func TestHooksUp(t *testing.T) {
 	})
 }
 
+// A peer below the gossip threshold has its offers and asks ignored before the hooks, and its
+// holdings handed to them; above it, all three reach the hooks. Score and Thresholds read the
+// router's.
+func TestHooksGossipThreshold(t *testing.T) {
+	synctestTest(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		hosts := getDefaultHosts(t, 2)
+		A := hosts[0].ID()
+		var mu sync.Mutex
+		appScore := -50.0 // A's score at B, below the gossip threshold
+		ha := &recHooks{}
+		hb := &recHooks{takes: []string{"WANT\x04", "HAVE\x04", "HAVE\x01"}}
+		a := getGossipsub(ctx, hosts[0], WithRouterHooks(ha))
+		b := getGossipsub(ctx, hosts[1], WithRouterHooks(hb), WithPeerScore(
+			&PeerScoreParams{
+				AppSpecificScore: func(p peer.ID) float64 {
+					mu.Lock()
+					defer mu.Unlock()
+					if p == A {
+						return appScore
+					}
+					return 0
+				},
+				AppSpecificWeight: 1,
+				DecayInterval:     DefaultDecayInterval,
+				DecayToZero:       DefaultDecayToZero,
+			},
+			&PeerScoreThresholds{GossipThreshold: -10, PublishThreshold: -100, GraylistThreshold: -1000},
+		))
+		connect(t, hosts[0], hosts[1])
+		subscribed(t, "t", a, b)
+		time.Sleep(2 * time.Second)
+
+		h := hb.handle()
+		var score float64
+		var th PeerScoreThresholds
+		onLoop(h, func() { score, th = h.Score(A), h.Thresholds() })
+		if score != -50 || th.GossipThreshold != -10 || th.PublishThreshold != -100 || th.GraylistThreshold != -1000 {
+			t.Fatalf("B's Score of A %v, Thresholds %+v; want -50 and the thresholds B was given", score, th)
+		}
+
+		frame := func(n string) *RPC {
+			return &RPC{RPC: pb.RPC{Control: &pb.ControlMessage{
+				Ihave:     []*pb.ControlIHave{{TopicID: strPtr("t"), MessageIDs: []string{have1 + n}}},
+				Iwant:     []*pb.ControlIWant{{MessageIDs: []string{wantID + n}}},
+				Idontwant: []*pb.ControlIDontWant{{MessageIDs: []string{haveID + n}}},
+			}}}
+		}
+		got := func() (offers, asks, holdings int) {
+			hb.mu.Lock()
+			defer hb.mu.Unlock()
+			return len(hb.offers), len(hb.asks), len(hb.holdings)
+		}
+		if !send(ha.handle(), hosts[1].ID(), frame("1"), nil) {
+			t.Fatal("A's queue to B refused the RPC")
+		}
+		time.Sleep(time.Second)
+		if o, w, d := got(); o != 0 || w != 0 || d != 1 {
+			t.Fatalf("below the gossip threshold, B's hooks got %d offers, %d asks, %d holdings; want 0, 0, 1", o, w, d)
+		}
+
+		mu.Lock()
+		appScore = 0
+		mu.Unlock()
+		if !send(ha.handle(), hosts[1].ID(), frame("2"), nil) {
+			t.Fatal("A's queue to B refused the RPC")
+		}
+		time.Sleep(time.Second)
+		if o, w, d := got(); o != 1 || w != 1 || d != 2 {
+			t.Fatalf("above the gossip threshold, B's hooks got %d offers, %d asks, %d holdings in all; want 1, 1, 2", o, w, d)
+		}
+	})
+}
+
 // Heartbeat runs at each heartbeat, and Do keeps its calls' order.
 func TestHooksHeartbeatDo(t *testing.T) {
 	synctestTest(t, func(t *testing.T) {

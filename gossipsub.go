@@ -938,12 +938,14 @@ func (gs *GossipSubRouter) HandleRPC(rpc *RPC) {
 		return
 	}
 
-	// The hooks see each kind of entry in its phase, ahead of gossipsub's handler of the kind.
-	if gs.hooks != nil && len(ctl.Ihave) > 0 {
+	// The hooks see each kind of entry in its phase, ahead of gossipsub's handler of the kind. A
+	// peer below the gossip threshold has its offers and asks ignored, the hooks' as gossipsub's.
+	gossip := gs.hooks != nil && gs.score.Score(rpc.from) >= gs.gossipThreshold
+	if gossip && len(ctl.Ihave) > 0 {
 		ctl.Ihave = gs.hooks.Offers(rpc.from, ctl.Ihave)
 	}
 	iwant := gs.handleIHave(rpc.from, ctl)
-	if gs.hooks != nil && len(ctl.Iwant) > 0 {
+	if gossip && len(ctl.Iwant) > 0 {
 		ctl.Iwant = gs.hooks.Asks(rpc.from, ctl.Iwant)
 	}
 	iWantResponses := gs.handleIWant(rpc.from, ctl)
