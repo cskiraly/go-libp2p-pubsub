@@ -3,6 +3,7 @@ package pubsub
 import (
 	"errors"
 	"fmt"
+	"maps"
 	"slices"
 	"sync"
 
@@ -220,6 +221,12 @@ func (h *HookHandle) Peers(topic string) []peer.ID {
 	}
 	slices.Sort(out)
 	return out
+}
+
+// Up is the peers whose outgoing stream is up, each with the protocol it speaks: those PeerUp told
+// of and PeerDown hasn't since. Hooks that start after peers came up read their state here.
+func (h *HookHandle) Up() map[peer.ID]protocol.ID {
+	return maps.Clone(h.gs.peers)
 }
 
 // Unwanted reports whether p sent an IDONTWANT for id that gossipsub still keeps.

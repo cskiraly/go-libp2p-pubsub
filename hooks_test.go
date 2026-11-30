@@ -471,6 +471,42 @@ func TestHooksPeerUpDown(t *testing.T) {
 	})
 }
 
+// Up is the peers PeerUp told of and PeerDown hasn't since, with their protocols.
+func TestHooksUp(t *testing.T) {
+	synctestTest(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		hosts := getDefaultHosts(t, 2)
+		hb := &recHooks{}
+		getGossipsub(ctx, hosts[0])
+		getGossipsub(ctx, hosts[1], WithRouterHooks(hb))
+		up := func() map[peer.ID]protocol.ID {
+			got := make(chan map[peer.ID]protocol.ID, 1)
+			hb.mu.Lock()
+			h := hb.h
+			hb.mu.Unlock()
+			h.Do(func() { got <- h.Up() })
+			return <-got
+		}
+		if u := up(); len(u) != 0 {
+			t.Fatalf("Up before any peer: %v", u)
+		}
+		connect(t, hosts[0], hosts[1])
+		time.Sleep(2 * time.Second)
+		A := hosts[0].ID()
+		if u := up(); len(u) != 1 || u[A] != GossipSubID_v13 {
+			t.Fatalf("Up with A connected: %v; want A on %s", u, GossipSubID_v13)
+		}
+		if err := hosts[1].Network().ClosePeer(A); err != nil {
+			t.Fatal(err)
+		}
+		time.Sleep(2 * time.Second)
+		if u := up(); len(u) != 0 {
+			t.Fatalf("Up after A left: %v", u)
+		}
+	})
+}
+
 // Heartbeat runs at each heartbeat, and Do keeps its calls' order.
 func TestHooksHeartbeatDo(t *testing.T) {
 	synctestTest(t, func(t *testing.T) {
