@@ -254,3 +254,39 @@ func TestRpcQueueCancelPop(t *testing.T) {
 		}
 	})
 }
+
+// TestRpcQueueCloseTellsReceipts: closing a queue tells each RPC still in it that carries a receipt,
+// once, with ErrQueueClosed, and leaves alone the RPCs already taken from it and those without one.
+func TestRpcQueueCloseTellsReceipts(t *testing.T) {
+	synctestTest(t, func(t *testing.T) {
+		q := newRpcQueue(32)
+		told := map[string][]error{}
+		receipt := func(name string) func(error) {
+			return func(err error) { told[name] = append(told[name], err) }
+		}
+		taken := &RPC{done: receipt("taken")}
+		if err := q.Push(taken, false); err != nil {
+			t.Fatal(err)
+		}
+		if rpc, err := q.Pop(context.Background()); err != nil || rpc != taken {
+			t.Fatalf("Pop gave %v, %v; want the first RPC", rpc, err)
+		}
+		for _, rpc := range []*RPC{{done: receipt("normal")}, {}} {
+			if err := q.Push(rpc, false); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := q.UrgentPush(&RPC{done: receipt("urgent")}, false); err != nil {
+			t.Fatal(err)
+		}
+		q.Close()
+		for _, name := range []string{"normal", "urgent"} {
+			if got := told[name]; len(got) != 1 || got[0] != ErrQueueClosed {
+				t.Fatalf("the %s RPC's receipt got %v, want ErrQueueClosed once", name, got)
+			}
+		}
+		if got := told["taken"]; len(got) != 0 {
+			t.Fatalf("the RPC taken before the close was told %v", got)
+		}
+	})
+}
