@@ -18,12 +18,23 @@ import (
 // order. Two runs over the same network therefore grow different meshes. WithDeterministicRand
 // makes these choices a function of a seed: each list is first sorted by a key that is the same in
 // every run, then shuffled with a source local to the router, and pushes go out in such a shuffled
-// order. A peer's key is its first known address, since peer IDs are new keys in every run while a
-// simulated network gives each node the same address each time.
+// order. A peer's key is its smallest known address, since peer IDs are new keys in every run while
+// a simulated network gives each node the same addresses each time.
 //
 // It seeds the router's choices only: the same lists are drawn from, with the same probabilities,
 // and no message, field or rule of the protocol changes. Without it the router uses the global
 // source as before.
+//
+// Left unseeded, so a run may still differ from another at one seed:
+//   - the order of PX records, which are sorted by peer id (shufflePeerInfo);
+//   - the message a gossip promise tracks (gossip_tracer.go, AddPromise), drawn from the global
+//     source; the tracker exists only with peer scoring on, where the draw picks the message a
+//     broken promise is counted against;
+//   - the heartbeat's walk over its topics, which is a map's order: a node in two or more topics
+//     hands the source's draws to its topics in a different order in each run;
+//   - sends that leave in a map's order: IDONTWANT to the mesh (Preprocess), GRAFT and PRUNE
+//     (Join, Leave, sendGraftPrune), the gossip and control that flush sends on their own, and
+//     subscription announcements (pubsub.go, announce).
 
 // WithDeterministicRand draws the router's random choices from a source seeded with seed.
 func WithDeterministicRand(seed int64) Option {
@@ -37,17 +48,23 @@ func WithDeterministicRand(seed int64) Option {
 	}
 }
 
-// peerKeys gives each peer the key it is sorted by: its first known address, or its id when it has
-// none. Each key is looked up once per shuffle.
+// peerKeys gives each peer the key it is sorted by: the smallest of its known addresses as strings,
+// or its id when it has none. The peerstore keeps a peer's addresses in a map, so the order Addrs
+// returns them in changes from run to run once a peer has two (identify can add one); the smallest
+// does not. Prysm's earlier fork of this package keyed on the first address Addrs returned
+// (stablePeerKey). The two keys agree whenever a peer has one address, which an exact comparison of
+// runs under the two forks needs. Each key is looked up once per shuffle.
 func (gs *GossipSubRouter) peerKeys(peers []peer.ID) map[peer.ID]string {
 	keys := make(map[peer.ID]string, len(peers))
 	for _, p := range peers {
 		if _, ok := keys[p]; ok {
 			continue
 		}
-		k := string(p)
-		if addrs := gs.p.host.Peerstore().Addrs(p); len(addrs) > 0 {
-			k = addrs[0].String()
+		k, found := string(p), false
+		for _, a := range gs.p.host.Peerstore().Addrs(p) {
+			if s := a.String(); !found || s < k {
+				k, found = s, true
+			}
 		}
 		keys[p] = k
 	}
@@ -80,6 +97,11 @@ func (gs *GossipSubRouter) shuffleStrings(lst []string) {
 	fisherYates(gs.rng, len(lst), func(i, j int) { lst[i], lst[j] = lst[j], lst[i] })
 }
 
+// shufflePeerInfo sorts PX records by peer id before the seeded shuffle. A peer id is a new key in
+// every run, so the order, and with it the records pxConnect tries, does not repeat at one seed.
+// Keying each record by an address in its signed peer record would make it repeat. It is left so
+// because the simulations this option serves turn peer exchange on at no node, and then no PRUNE
+// carries records and pxConnect has nothing to order.
 func (gs *GossipSubRouter) shufflePeerInfo(peers []*pb.PeerInfo) {
 	if gs.rng == nil {
 		shufflePeerInfo(peers)

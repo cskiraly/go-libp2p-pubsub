@@ -13,6 +13,8 @@ import (
 
 	"github.com/libp2p/go-libp2p/core/host"
 	"github.com/libp2p/go-libp2p/core/peer"
+	"github.com/libp2p/go-libp2p/core/peerstore"
+	ma "github.com/multiformats/go-multiaddr"
 )
 
 // TestDeterministicRandSameSeedSameMesh grows a mesh twice over one simulated network at one seed
@@ -73,6 +75,38 @@ func detRandMesh(t *testing.T, seed int64) [][]int {
 		}
 	})
 	return mesh
+}
+
+// TestDeterministicRandPeerKeyIsSmallestAddress checks the sort key of a peer: its only address when
+// it has one, the smallest of its addresses as strings when it has several, whatever order the
+// peerstore returns them in, and its id when it has none.
+func TestDeterministicRandPeerKeyIsSmallestAddress(t *testing.T) {
+	synctestTest(t, func(t *testing.T) {
+		hosts := getDefaultHosts(t, 2)
+		gs := &GossipSubRouter{p: &PubSub{host: hosts[0]}}
+		ps := hosts[0].Peerstore()
+		addrs := []string{"/ip4/10.0.0.9/udp/9000/quic-v1", "/ip4/10.0.0.10/udp/9000/quic-v1", "/ip4/10.0.0.2/udp/9000/quic-v1"}
+		const smallest = "/ip4/10.0.0.10/udp/9000/quic-v1"
+
+		one := hosts[1].ID()
+		ps.ClearAddrs(one)
+		ps.AddAddr(one, ma.StringCast(addrs[0]), peerstore.PermanentAddrTTL)
+		if k := gs.peerKeys([]peer.ID{one})[one]; k != addrs[0] {
+			t.Fatalf("one address: key %q, want %q", k, addrs[0])
+		}
+		for _, a := range addrs[1:] {
+			ps.AddAddr(one, ma.StringCast(a), peerstore.PermanentAddrTTL)
+		}
+		for i := 0; i < 20; i++ {
+			if k := gs.peerKeys([]peer.ID{one})[one]; k != smallest {
+				t.Fatalf("three addresses: key %q, want %q", k, smallest)
+			}
+		}
+		none := peer.ID("no-addresses")
+		if k := gs.peerKeys([]peer.ID{none})[none]; k != string(none) {
+			t.Fatalf("no address: key %q, want the id", k)
+		}
+	})
 }
 
 // TestDeterministicRandShufflesIgnoreInputOrder checks the shuffles' contract: under one seed the
