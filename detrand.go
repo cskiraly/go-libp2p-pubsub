@@ -19,7 +19,8 @@ import (
 // makes these choices a function of a seed: each list is first sorted by a key that is the same in
 // every run, then shuffled with a source local to the router, and pushes go out in such a shuffled
 // order. A peer's key is its smallest known address, since peer IDs are new keys in every run while
-// a simulated network gives each node the same addresses each time.
+// a simulated network gives each node the same addresses each time. The heartbeat maintains its
+// topics in sorted order, so that each topic takes the same draws from the source in every run.
 //
 // It seeds the router's choices only: the same lists are drawn from, with the same probabilities,
 // and no message, field or rule of the protocol changes. Without it the router uses the global
@@ -30,8 +31,6 @@ import (
 //   - the message a gossip promise tracks (gossip_tracer.go, AddPromise), drawn from the global
 //     source; the tracker exists only with peer scoring on, where the draw picks the message a
 //     broken promise is counted against;
-//   - the heartbeat's walk over its topics, which is a map's order: a node in two or more topics
-//     hands the source's draws to its topics in a different order in each run;
 //   - sends that leave in a map's order: IDONTWANT to the mesh (Preprocess), GRAFT and PRUNE
 //     (Join, Leave, sendGraftPrune), the gossip and control that flush sends on their own, and
 //     subscription announcements (pubsub.go, announce).
@@ -51,9 +50,8 @@ func WithDeterministicRand(seed int64) Option {
 // peerKeys gives each peer the key it is sorted by: the smallest of its known addresses as strings,
 // or its id when it has none. The peerstore keeps a peer's addresses in a map, so the order Addrs
 // returns them in changes from run to run once a peer has two (identify can add one); the smallest
-// does not. Prysm's earlier fork of this package keyed on the first address Addrs returned
-// (stablePeerKey). The two keys agree whenever a peer has one address, which an exact comparison of
-// runs under the two forks needs. Each key is looked up once per shuffle.
+// does not. An earlier version of this option keyed on the first address Addrs returned; the two
+// agree whenever a peer has one address. Each key is looked up once per shuffle.
 func (gs *GossipSubRouter) peerKeys(peers []peer.ID) map[peer.ID]string {
 	keys := make(map[peer.ID]string, len(peers))
 	for _, p := range peers {
@@ -109,6 +107,20 @@ func (gs *GossipSubRouter) shufflePeerInfo(peers []*pb.PeerInfo) {
 	}
 	sort.Slice(peers, func(i, j int) bool { return string(peers[i].GetPeerID()) < string(peers[j].GetPeerID()) })
 	fisherYates(gs.rng, len(peers), func(i, j int) { peers[i], peers[j] = peers[j], peers[i] })
+}
+
+// topicOrder lists the topics of m, the mesh or the fanout, in the order the heartbeat maintains
+// them: the map's own order, or under WithDeterministicRand sorted, so that each topic takes the
+// same draws from the router's source in every run.
+func (gs *GossipSubRouter) topicOrder(m map[string]map[peer.ID]struct{}) []string {
+	topics := make([]string, 0, len(m))
+	for topic := range m {
+		topics = append(topics, topic)
+	}
+	if gs.rng != nil {
+		sort.Strings(topics)
+	}
+	return topics
 }
 
 // pushOrder lists the peers a message is pushed to, in the order the pushes leave: the map's own

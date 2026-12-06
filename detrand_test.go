@@ -21,23 +21,41 @@ import (
 // and expects the same mesh at every node; a second seed must grow a different one, or the test
 // could not tell seeds apart.
 func TestDeterministicRandSameSeedSameMesh(t *testing.T) {
-	first := detRandMesh(t, 7)
-	again := detRandMesh(t, 7)
+	first := detRandMesh(t, 7, "detrand")
+	again := detRandMesh(t, 7, "detrand")
 	if !reflect.DeepEqual(first, again) {
 		t.Fatalf("seed 7 grew two meshes:\n%v\n%v", first, again)
 	}
-	other := detRandMesh(t, 8)
+	other := detRandMesh(t, 8, "detrand")
 	if reflect.DeepEqual(first, other) {
 		t.Fatalf("seeds 7 and 8 grew the same mesh: %v", first)
 	}
 }
 
+// TestDeterministicRandSameSeedSameMeshTwoTopics does the same with every node in two topics: the
+// heartbeat must maintain them in one order in every run, or the topics take each other's draws.
+func TestDeterministicRandSameSeedSameMeshTwoTopics(t *testing.T) {
+	first := detRandMesh(t, 7, "detrand-a", "detrand-b")
+	for i := 0; i < 3; i++ {
+		if again := detRandMesh(t, 7, "detrand-a", "detrand-b"); !reflect.DeepEqual(first, again) {
+			t.Fatalf("seed 7 grew two meshes in run %d:\n%v\n%v", i+2, first, again)
+		}
+	}
+	other := detRandMesh(t, 8, "detrand-a", "detrand-b")
+	if reflect.DeepEqual(first, other) {
+		t.Fatalf("seeds 7 and 8 grew the same meshes: %v", first)
+	}
+}
+
 // detRandMesh connects 20 nodes in a fixed graph (node i to i+1, i+2, i+3, i+5 and i+8, modulo 20:
-// ten neighbours each, more than D), lets the heartbeats build a mesh on one topic, and returns
-// each node's mesh as the sorted indices of its mesh peers.
-func detRandMesh(t *testing.T, seed int64) [][]int {
-	const n, topic = 20, "detrand"
-	mesh := make([][]int, n)
+// ten neighbours each, more than D), lets the heartbeats build a mesh on each topic, and returns
+// each node's mesh in each topic as the sorted indices of its mesh peers.
+func detRandMesh(t *testing.T, seed int64, topics ...string) [][][]int {
+	const n = 20
+	mesh := make([][][]int, len(topics))
+	for k := range mesh {
+		mesh[k] = make([][]int, n)
+	}
 	synctestTest(t, func(t *testing.T) {
 		ctx, cancel := context.WithCancel(context.Background())
 		defer cancel()
@@ -52,8 +70,10 @@ func detRandMesh(t *testing.T, seed int64) [][]int {
 			}
 		}
 		for _, ps := range psubs {
-			if _, err := ps.Subscribe(topic); err != nil {
-				t.Fatal(err)
+			for _, topic := range topics {
+				if _, err := ps.Subscribe(topic); err != nil {
+					t.Fatal(err)
+				}
 			}
 		}
 		time.Sleep(10 * time.Second)
@@ -65,13 +85,15 @@ func detRandMesh(t *testing.T, seed int64) [][]int {
 		for i, ps := range psubs {
 			done := make(chan struct{})
 			ps.eval <- func() {
-				for p := range ps.rt.(*GossipSubRouter).mesh[topic] {
-					mesh[i] = append(mesh[i], index[p])
+				for k, topic := range topics {
+					for p := range ps.rt.(*GossipSubRouter).mesh[topic] {
+						mesh[k][i] = append(mesh[k][i], index[p])
+					}
+					sort.Ints(mesh[k][i])
 				}
 				close(done)
 			}
 			<-done
-			sort.Ints(mesh[i])
 		}
 	})
 	return mesh
