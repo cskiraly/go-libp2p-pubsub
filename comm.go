@@ -98,6 +98,10 @@ func (p *PubSub) handleNewStream(s network.Stream) {
 		return
 	}
 
+	if streamedRead.Load() {
+		p.readStreamed(s, s, peer) // rpcread.go
+		return
+	}
 	r := msgio.NewVarintReaderSize(s, p.maxMessageSize)
 	for {
 		// Peek at the message length to know when we should mark the start time
@@ -139,6 +143,11 @@ func (p *PubSub) handleNewStream(s network.Stream) {
 
 			p.rpcLogger.Warn("bogus rpc from", "peer", s.Conn().RemotePeer(), "err", err)
 			return
+		}
+		if internOn.Load() {
+			for _, m := range rpc.Publish {
+				m.Data = internAdopt(m.Data) // proto.Unmarshal's own copy (intern.go)
+			}
 		}
 
 		timeToReceive := time.Since(start)
@@ -220,13 +229,17 @@ func (p *PubSub) handleSendingMessages(ctx context.Context, s network.Stream, ou
 	writeRpc := func(rpc *RPC) error {
 		size := uint64(proto.Size(&rpc.RPC))
 
-		buf := pool.Get(varint.UvarintSize(size) + int(size))
-		defer pool.Put(buf)
+		var out []byte // the whole RPC, unless it is written in chunks (chunkwrite.go)
+		if !chunkedWrite.Load() {
+			buf := pool.Get(varint.UvarintSize(size) + int(size))
+			defer pool.Put(buf)
 
-		n := binary.PutUvarint(buf, size)
-		out, err := proto.MarshalOptions{}.MarshalAppend(buf[:n], &rpc.RPC)
-		if err != nil {
-			return err
+			n := binary.PutUvarint(buf, size)
+			var err error
+			out, err = proto.MarshalOptions{}.MarshalAppend(buf[:n], &rpc.RPC)
+			if err != nil {
+				return err
+			}
 		}
 
 		if err := s.SetWriteDeadline(time.Now().Add(time.Second * 30)); err != nil {
@@ -235,7 +248,12 @@ func (p *PubSub) handleSendingMessages(ctx context.Context, s network.Stream, ou
 		}
 
 		start := time.Now()
-		_, err = s.Write(out)
+		var err error
+		if out != nil {
+			_, err = s.Write(out)
+		} else {
+			_, err = writeRPCChunked(s, &rpc.RPC, size)
+		}
 		writeDuration := time.Since(start)
 		if err != nil {
 			p.rpcLogger.Debug("failed to send message", "peer", s.Conn().RemotePeer(), "rpc", rpc, "err", err)
