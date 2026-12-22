@@ -9,6 +9,8 @@ import (
 
 	"github.com/libp2p/go-libp2p/core/host"
 	"github.com/libp2p/go-libp2p/core/peer"
+
+	pb "github.com/libp2p/go-libp2p-pubsub/pb"
 )
 
 // TestPacedGossipQueuesAndReleases: under WithPacedGossip the heartbeat's IHAVEs wait in the
@@ -98,6 +100,54 @@ func TestPacedGossipOff(t *testing.T) {
 			t.Fatal("paced-gossip stats without paced gossip")
 		}
 	})
+}
+
+// TestPacedGossipShufflesTopics: under WithDeterministicRand the heartbeat walks its topics sorted,
+// and with WithPacedGossip emitShuffled queues their IHAVEs in a shuffle from the router's source,
+// so the topic at the head of the pacer's queue changes from heartbeat to heartbeat, as gossipsub's
+// map order makes it. Two routers with the same seed shuffle alike.
+func TestPacedGossipShufflesTopics(t *testing.T) {
+	topics := []string{"t0", "t1", "t2", "t3", "t4", "t5"}
+	heads := func(seed int64) []string {
+		var out []string
+		synctestTest(t, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			ps, gs := disciplinedNode(t, ctx, "pg", WithDeterministicRand(seed), WithPacedGossip(time.Hour, 0))
+			p1 := peer.ID("p1")
+			onLoopOf(t, ps, func() {
+				gs.peers[p1] = GossipSubID_v12
+				for _, tp := range topics {
+					gs.p.topics[tp] = map[peer.ID]peerTopicState{p1: {}}
+					gs.mcache.Put(&Message{Message: &pb.Message{Topic: &tp}, ID: "m-" + tp})
+				}
+				for range 20 {
+					held := make([]pacedEmission, 0, len(topics))
+					for _, tp := range topics {
+						held = append(held, pacedEmission{tp, nil})
+					}
+					gs.paced.queue = gs.paced.queue[:0]
+					gs.emitShuffled(held)
+					if len(gs.paced.queue) != len(topics) {
+						t.Fatalf("queued %d jobs, want one a topic", len(gs.paced.queue))
+					}
+					out = append(out, gs.paced.queue[0].topic)
+				}
+			})
+		})
+		return out
+	}
+	a, b := heads(7), heads(7)
+	if fmt.Sprint(a) != fmt.Sprint(b) {
+		t.Fatalf("one seed shuffled two ways: %v and %v", a, b)
+	}
+	seen := map[string]bool{}
+	for _, h := range a {
+		seen[h] = true
+	}
+	if len(seen) < 3 {
+		t.Fatalf("heads %v: the same topics stay first", a)
+	}
 }
 
 // TestGossipsubPlusDelivers runs a sparse network with every option on, as the Gossipsub-Plus arm

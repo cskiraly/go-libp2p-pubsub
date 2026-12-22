@@ -1776,6 +1776,17 @@ func (gs *GossipSubRouter) heartbeat() {
 		return s
 	}
 
+	// Under WithPacedGossip and WithDeterministicRand both, the topics' gossip waits until both loops
+	// are done and goes out in a shuffle (emitShuffled); otherwise each topic's goes out in its turn.
+	var held []pacedEmission
+	emit := func(topic string, exclude map[peer.ID]struct{}) {
+		if gs.paced != nil && gs.rng != nil {
+			held = append(held, pacedEmission{topic, exclude})
+			return
+		}
+		gs.emitGossip(topic, exclude)
+	}
+
 	// maintain the mesh for topics we have joined
 	for _, topic := range gs.topicOrder(gs.mesh) {
 		peers := gs.mesh[topic]
@@ -1950,7 +1961,7 @@ func (gs *GossipSubRouter) heartbeat() {
 
 		// 2nd arg are mesh peers excluded from gossip. We already push
 		// messages to them, so its redundant to gossip IHAVEs.
-		gs.emitGossip(topic, peers)
+		emit(topic, peers)
 	}
 
 	// expire fanout for topics we haven't published to in a while
@@ -1990,8 +2001,9 @@ func (gs *GossipSubRouter) heartbeat() {
 
 		// 2nd arg are fanout peers excluded from gossip. We already push
 		// messages to them, so its redundant to gossip IHAVEs.
-		gs.emitGossip(topic, peers)
+		emit(topic, peers)
 	}
+	gs.emitShuffled(held)
 
 	// send coalesced GRAFT/PRUNE messages (will piggyback gossip)
 	gs.sendGraftPrune(tograft, toprune, noPX)

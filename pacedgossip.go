@@ -67,6 +67,25 @@ func (gs *GossipSubRouter) gossipTo(p peer.ID, topic string, mids []string) {
 	gs.startPacer()
 }
 
+// pacedEmission is one topic's heartbeat gossip, held for emitShuffled: the topic and the peers
+// that get no IHAVE for it (its mesh or fanout).
+type pacedEmission struct {
+	topic   string
+	exclude map[peer.ID]struct{}
+}
+
+// emitShuffled emits the held topics' gossip in a shuffle from the router's source. The pacer sends
+// the queue in order, one IHAVE a tick, and drops what is still queued after a heartbeat, so the
+// first topics queued are the ones gossiped. Under WithDeterministicRand the heartbeat walks its
+// topics sorted, which would give the same topics the pacer's whole heartbeat every time; gossipsub
+// walks its maps, whose order changes at every heartbeat. Event loop, at the heartbeat.
+func (gs *GossipSubRouter) emitShuffled(held []pacedEmission) {
+	fisherYates(gs.rng, len(held), func(i, j int) { held[i], held[j] = held[j], held[i] })
+	for _, e := range held {
+		gs.emitGossip(e.topic, e.exclude)
+	}
+}
+
 // pacedBorn stamps an id as it enters the message cache. Event loop.
 func (gs *GossipSubRouter) pacedBorn(mid string) {
 	if gs.paced != nil {
