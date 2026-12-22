@@ -30,7 +30,9 @@ import (
 //
 // The rule (one announcer at a time, the next after a timeout, no more asks of a peer that broke
 // its promise) is card 5, "Disciplined pulls", of "Informed Diffusion: making home builders
-// publish fast" (ethresear.ch topic 26151). The code is ported from the research build that
+// publish fast" (ethresear.ch topic 26151), which builds on issue #606 and PR #625, the
+// one-ask-per-id window of the das-simulator-nim, and the post "EIP-8411: What segmented payload
+// diffusion is made of" (ethresear.ch topic 26025). The code is ported from the research build that
 // measured it (Prysm's vendored pubsub fork, phaseforward.go), keeping only what these options
 // reach. Every option is off by default; without them the router behaves as before.
 //
