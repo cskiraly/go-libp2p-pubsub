@@ -10,6 +10,7 @@ import (
 	"math/rand"
 	"slices"
 	"sort"
+	"sync/atomic"
 	"time"
 
 	pb "github.com/libp2p/go-libp2p-pubsub/pb"
@@ -652,6 +653,25 @@ type GossipSubRouter struct {
 	// number of heartbeats since the beginning of time; this allows us to amortize some resource
 	// clean up -- eg backoff clean up.
 	heartbeatTicks uint64
+
+	// The IWANT discipline, the commitment park and the offer table (iwantdiscipline.go). Each
+	// map is nil while its option is off.
+	iwantWindow    time.Duration                    // WithIWantDiscipline: at most one IWANT per id within it
+	iwantAsked     map[string]time.Time             // ids with an IWANT in flight, by the time of the ask
+	iwantPromised  map[string]map[peer.ID]time.Time // WithIHaveCommitmentPark: open promises per id, by peer and ask time
+	parkK          int                              // breaks before a peer is parked
+	parkTTL        time.Duration                    // how long a parked peer's IHAVEs are ignored
+	parkPromise    time.Duration                    // a promise's deadline after its ask
+	parkBreaks     map[peer.ID]int                  // breaks per peer
+	parkedUntil    map[peer.ID]time.Time            // parked peers, by the end of their park
+	parkBreaksCtr  *atomic.Int64                    // optional, the application's: breaks
+	parksCtr       *atomic.Int64                    // optional, the application's: parks
+	offerTable     map[string]map[peer.ID]time.Time // WithOfferTable: an unseen id's announcers, by the time of their last IHAVE
+	offerTried     map[string]map[peer.ID]time.Time // the announcers asked per id, by the time of the ask
+	offerByPeer    map[peer.ID]int                  // ids recorded per peer, for the per-peer bound
+	offerPeerBound int                              // WithOfferPeerBound: the per-peer bound when above 0
+	offerRetryCtr  *atomic.Int64                    // optional, the application's: the retry timers' asks
+	offerOutcome   func(mid string, o OfferOutcome) // WithOfferOutcomes: what became of each new (id, announcer) pair
 }
 
 var _ BatchPublisher = &GossipSubRouter{}
@@ -888,6 +908,10 @@ func (gs *GossipSubRouter) AcceptFrom(p peer.ID) AcceptStatus {
 func (gs *GossipSubRouter) Preprocess(from peer.ID, msgs []*Message) {
 	tmids := make(map[string][]string)
 	for _, msg := range msgs {
+		if gs.iwantAsked != nil {
+			// The delivery closes the id's promises and clears it from the offer table.
+			gs.iwantDelivered(gs.p.idGen.ID(msg))
+		}
 		if len(msg.GetData()) < gs.params.IDontWantMessageThreshold {
 			continue
 		}
@@ -976,6 +1000,12 @@ func (gs *GossipSubRouter) handleIHave(p peer.ID, ctl *pb.ControlMessage) []*pb.
 		return nil
 	}
 
+	// A parked peer's IHAVEs are ignored until its park ends (WithIHaveCommitmentPark), and don't
+	// count toward its limit.
+	if gs.peerParked(p) {
+		return nil
+	}
+
 	// IHAVE flood protection
 	gs.peerhave[p]++
 	if gs.peerhave[p] > gs.params.MaxIHaveMessages {
@@ -985,6 +1015,10 @@ func (gs *GossipSubRouter) handleIHave(p peer.ID, ctl *pb.ControlMessage) []*pb.
 	if gs.iasked[p] >= gs.params.MaxIHaveLength {
 		gs.logger.Debug("IHAVE: peer has already advertised too many messages; ignoring", "peer", p, "messageCount", gs.iasked[p])
 		return nil
+	}
+
+	if gs.iwantAsked != nil {
+		return gs.handleIHaveDisciplined(p, ctl)
 	}
 
 	iwant := make(map[string]struct{})
@@ -1712,6 +1746,9 @@ func (gs *GossipSubRouter) heartbeat() {
 
 	// clean up IDONTWANT counters
 	gs.clearIDontWantCounters()
+
+	// forget the asks whose window passed, and the offers that aged out
+	gs.clearIWantAsked()
 
 	if gs.hooks != nil {
 		gs.hooks.Heartbeat()

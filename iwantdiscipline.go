@@ -1,0 +1,522 @@
+package pubsub
+
+import (
+	"fmt"
+	"sort"
+	"sync/atomic"
+	"time"
+
+	pb "github.com/libp2p/go-libp2p-pubsub/pb"
+
+	"github.com/libp2p/go-libp2p/core/peer"
+)
+
+// Disciplined IWANT, the offer table and the commitment park.
+//
+// Stock gossipsub asks for a message id again whenever another peer's IHAVE for it arrives while
+// an earlier IWANT is still in flight: handleIHave checks only the seen cache, which stays false
+// until the message lands. On paths heavy with announcements that is the main source of duplicate
+// copies (go-libp2p-pubsub issue #606; PR #625 bounds the asks per id with a budget). The options
+// here ask one announcer at a time instead:
+//
+//   - WithIWantDiscipline lets at most one IWANT per message id out within a window; once the
+//     window passes, the next IHAVE may ask again, so a lost answer costs one window and not the
+//     message.
+//   - WithOfferTable remembers every announcer of an id not yet seen, and one window after each
+//     ask re-asks the best announcer not yet tried, so the node does not wait for a new IHAVE
+//     that a relay which announces once never sends.
+//   - WithIHaveCommitmentPark treats each ask as a promise with its own deadline: a peer that
+//     leaves k promises unserved has its announcements ignored for a while.
+//
+// The rule (one announcer at a time, the next after a timeout, no more asks of a peer that broke
+// its promise) is card 5, "Disciplined pulls", of "Informed Diffusion: making home builders
+// publish fast" (ethresear.ch topic 26151). The code is ported from the research build that
+// measured it (Prysm's vendored pubsub fork, phaseforward.go), keeping only what these options
+// reach. Every option is off by default; without them the router behaves as before.
+//
+// All of the state lives on the router's event loop, like every other router map; the timers
+// hand their work back to the loop through eval.
+
+// WithIWantDiscipline lets at most one IWANT per message id out within window. The window has to
+// cover a round trip and the peer's transmission of what was asked, as any request timeout does;
+// a window shorter than that brings the duplicates back.
+func WithIWantDiscipline(window time.Duration) Option {
+	return func(ps *PubSub) error {
+		gs, ok := ps.rt.(*GossipSubRouter)
+		if !ok {
+			return fmt.Errorf("iwant discipline requires a gossipsub router")
+		}
+		if window <= 0 {
+			return fmt.Errorf("iwant discipline window must be positive")
+		}
+		gs.iwantWindow = window
+		gs.iwantAsked = make(map[string]time.Time)
+		return nil
+	}
+}
+
+// WithIHaveCommitmentPark treats an IHAVE as a binding offer under the IWANT discipline. Each ask
+// opens a promise for its (id, peer) pair that falls due promise after the ask. A promise still
+// open at its deadline is a break, and a peer with k breaks is parked: the router ignores its
+// IHAVEs for ttl. A delivery of the id, from any peer, closes every open promise for it. The
+// promise's deadline is apart from the discipline's window, so a short window moves on and asks
+// elsewhere while the slow peer's promise still runs to its deadline. A peer's breaks are never
+// forgotten; with k = 1 each break parks the peer for ttl from then. Parking gates the asks only:
+// pushes, scores and everything else about the peer are untouched.
+//
+// breaks and parks, when not nil, count the breaks and the parks the node makes (a park of a
+// peer whose earlier park is still on record is not counted again). Requires
+// WithIWantDiscipline first.
+func WithIHaveCommitmentPark(k int, promise, ttl time.Duration, breaks, parks *atomic.Int64) Option {
+	return func(ps *PubSub) error {
+		gs, ok := ps.rt.(*GossipSubRouter)
+		if !ok {
+			return fmt.Errorf("commitment park requires a gossipsub router")
+		}
+		if gs.iwantAsked == nil {
+			return fmt.Errorf("commitment park requires WithIWantDiscipline first")
+		}
+		if k < 1 || ttl <= 0 || promise <= 0 {
+			return fmt.Errorf("commitment park needs k >= 1, a positive ttl, and a positive promise")
+		}
+		gs.parkPromise = promise
+		gs.iwantPromised = make(map[string]map[peer.ID]time.Time)
+		gs.parkBreaks = make(map[peer.ID]int)
+		gs.parkedUntil = make(map[peer.ID]time.Time)
+		gs.parkK = k
+		gs.parkTTL = ttl
+		gs.parkBreaksCtr = breaks
+		gs.parksCtr = parks
+		return nil
+	}
+}
+
+// WithOfferTable makes the IWANT discipline remember every announcement instead of dropping the
+// ones it cannot act on. Announcers of an id not yet seen go into a table with the time of their
+// last IHAVE; every ask the discipline lets out arms a timer one window later, which asks the best
+// announcer in the table not yet tried for the id, or, once all were tried, the one tried longest
+// ago. Parked peers are passed over. A delivery of the id clears it from the table, and entries
+// older than offerTTL age out at the heartbeat. A relay announces an id once, so a node that
+// forgot the announcements it could not act on would have to wait for a heartbeat's gossip.
+//
+// retries, when not nil, counts the asks the timers send. Requires WithIWantDiscipline first.
+func WithOfferTable(retries *atomic.Int64) Option {
+	return func(ps *PubSub) error {
+		gs, ok := ps.rt.(*GossipSubRouter)
+		if !ok {
+			return fmt.Errorf("offer table requires a gossipsub router")
+		}
+		if gs.iwantAsked == nil {
+			return fmt.Errorf("offer table requires WithIWantDiscipline first")
+		}
+		gs.offerTable = make(map[string]map[peer.ID]time.Time)
+		gs.offerTried = make(map[string]map[peer.ID]time.Time)
+		gs.offerByPeer = make(map[peer.ID]int)
+		gs.offerRetryCtr = retries
+		return nil
+	}
+}
+
+// OfferOutcome is what the offer table did with an announcement of an id by a peer it had not
+// yet recorded for that id.
+type OfferOutcome int
+
+const (
+	// OfferRecorded: the table recorded the announcer for the id.
+	OfferRecorded OfferOutcome = iota
+	// OfferRefusedPeerBound: the table refused it, as the peer is at its bound of undelivered
+	// ids (OfferPerPeer, or WithOfferPeerBound's).
+	OfferRefusedPeerBound
+	// OfferRefusedIDBound: the table refused it, as the id already has OfferPerID announcers.
+	OfferRefusedIDBound
+)
+
+// WithOfferOutcomes hands hook what the offer table does with each announcement of an id by a
+// peer it has not recorded for that id: recorded, or refused at one of the table's two bounds. It
+// only reports: the table does the same with or without it. A pair is reported as recorded each
+// time the table records it: once while the table holds it (an announcement that only refreshes
+// it is not reported), and again if it is announced after the table dropped it. A refused pair
+// stays unrecorded, so each further announcement of it while the bound holds is reported again:
+// the refusals count announcements, not pairs. The hook runs on the router's event loop and must
+// not block. Requires WithOfferTable first.
+func WithOfferOutcomes(hook func(mid string, o OfferOutcome)) Option {
+	return func(ps *PubSub) error {
+		gs, ok := ps.rt.(*GossipSubRouter)
+		if !ok {
+			return fmt.Errorf("offer outcomes require a gossipsub router")
+		}
+		if gs.offerTable == nil {
+			return fmt.Errorf("offer outcomes require WithOfferTable first")
+		}
+		gs.offerOutcome = hook
+		return nil
+	}
+}
+
+// WithOfferPeerBound sets the offer table's per-peer bound, the number of undelivered ids the
+// table records one peer for, in place of OfferPerPeer. Requires WithOfferTable first.
+func WithOfferPeerBound(n int) Option {
+	return func(ps *PubSub) error {
+		gs, ok := ps.rt.(*GossipSubRouter)
+		if !ok {
+			return fmt.Errorf("offer peer bound requires a gossipsub router")
+		}
+		if gs.offerTable == nil {
+			return fmt.Errorf("offer peer bound requires WithOfferTable first")
+		}
+		if n <= 0 {
+			return fmt.Errorf("offer peer bound %d: want at least 1", n)
+		}
+		gs.offerPeerBound = n
+		return nil
+	}
+}
+
+// The offer table's bounds. A peer at its bound of undelivered ids is not recorded for more (in a
+// node built for production that refusal is what a score would count: 70 peers of 256 entries are
+// about 1 MB at worst), and an id keeps at most OfferPerID announcers. Entries also age out after
+// offerTTL, swept at the heartbeat, so ids that are never delivered can't pile up and blind the
+// table to honest offers.
+const (
+	// OfferPerPeer is the default per-peer bound (WithOfferPeerBound replaces it).
+	OfferPerPeer = 256
+	// OfferPerID is the most announcers the table records for one id.
+	OfferPerID = 16
+	offerTTL   = 30 * time.Second
+	// offerRetryLag is how long after the window an ask's retry timer fires.
+	offerRetryLag = 5 * time.Millisecond
+)
+
+// handleIHaveDisciplined is handleIHave's ask decision under WithIWantDiscipline, after the
+// score, park and flood checks: it records each announced id in the offer table, and asks for at
+// most the peer's IHAVE length allowance of them, in a random order, each only if the discipline
+// lets an ask for it out now. The order is drawn before the discipline is consulted, because the
+// discipline records an ask as it lets it out: drawing the ids to send after it would leave ids
+// recorded as asked that no IWANT carried.
+func (gs *GossipSubRouter) handleIHaveDisciplined(p peer.ID, ctl *pb.ControlMessage) []*pb.ControlIWant {
+	iwant := make(map[string]struct{})
+	candidates := make([]string, 0, 32)
+	for _, ihave := range ctl.GetIhave() {
+		topic := ihave.GetTopicID()
+		if _, ok := gs.mesh[topic]; !ok {
+			continue
+		}
+		if !gs.p.peerFilter(p, topic) {
+			continue
+		}
+		for msgIdx, mid := range ihave.GetMessageIDs() {
+			// prevent remote peer from sending too many msg_ids on a single IHAVE message
+			if msgIdx >= gs.params.MaxIHaveLength {
+				gs.logger.Debug("IHAVE: peer has sent IHAVE on topic with too many messages; ignoring remaining msgs", "peer", p, "topic", topic, "messageCount", len(ihave.MessageIDs))
+				break
+			}
+			if gs.p.seenMessage(mid) {
+				continue
+			}
+			gs.recordOffer(mid, p)
+			if _, dup := iwant[mid]; dup {
+				continue
+			}
+			iwant[mid] = struct{}{}
+			candidates = append(candidates, mid)
+		}
+	}
+	if len(candidates) == 0 {
+		return nil
+	}
+
+	allowance := gs.params.MaxIHaveLength - gs.iasked[p]
+	if allowance <= 0 {
+		return nil
+	}
+	gs.shuffleStrings(candidates)
+	iwantlst := make([]string, 0, min(len(candidates), allowance))
+	for _, mid := range candidates {
+		if len(iwantlst) >= allowance {
+			break
+		}
+		if !gs.iwantAllowed(mid, p) {
+			continue
+		}
+		iwantlst = append(iwantlst, mid)
+	}
+	if len(iwantlst) == 0 {
+		return nil
+	}
+
+	gs.logger.Debug("IHAVE: Asking for messages from peer", "asking", len(iwantlst), "candidates", len(candidates), "peer", p)
+	gs.iasked[p] += len(iwantlst)
+	gs.gossipTracer.AddPromise(p, iwantlst)
+	return []*pb.ControlIWant{{MessageIDs: iwantlst}}
+}
+
+// iwantAllowed reports whether an IWANT for mid may go to from now, and records the ask if so:
+// its time, the try in the offer table with its retry timer, and the promise with its deadline.
+func (gs *GossipSubRouter) iwantAllowed(mid string, from peer.ID) bool {
+	if gs.iwantAsked == nil {
+		return true
+	}
+	if at, ok := gs.iwantAsked[mid]; ok && time.Since(at) < gs.iwantWindow {
+		return false
+	}
+	now := time.Now()
+	gs.iwantAsked[mid] = now
+	if gs.offerTable != nil {
+		tried := gs.offerTried[mid]
+		if tried == nil {
+			tried = make(map[peer.ID]time.Time)
+			gs.offerTried[mid] = tried
+		}
+		tried[from] = now
+		m := mid
+		time.AfterFunc(gs.iwantWindow+offerRetryLag, func() {
+			select {
+			case gs.p.eval <- func() { gs.retryOfferedPull(m) }:
+			case <-gs.p.ctx.Done():
+			}
+		})
+	}
+	if gs.iwantPromised != nil {
+		// The promise is per (id, peer) and outlives the discipline's move to another
+		// announcer, so a short window asks elsewhere while the slow peer's own deadline still
+		// runs. A delivery of the id from anyone closes every open promise for it.
+		peers := gs.iwantPromised[mid]
+		if peers == nil {
+			peers = make(map[peer.ID]time.Time)
+			gs.iwantPromised[mid] = peers
+		}
+		// A new ask of a peer whose promise for this id is still open keeps the earlier
+		// deadline: if each new ask moved it, a silent sole announcer asked every window would
+		// never be judged.
+		if _, open := peers[from]; open {
+			return true
+		}
+		peers[from] = now
+		m, f := mid, from
+		time.AfterFunc(gs.parkPromise, func() {
+			select {
+			case gs.p.eval <- func() { gs.promiseDue(m, f, now) }:
+			case <-gs.p.ctx.Done():
+			}
+		})
+	}
+	return true
+}
+
+// promiseDue runs on the event loop at a promise's deadline. A promise already closed (the id was
+// delivered) or made again (a newer ask of the same peer) is not charged; one still open is a
+// break, charged to the asked peer. If the ask is still the id's current one, its slot is freed,
+// so the next IHAVE may ask at once.
+func (gs *GossipSubRouter) promiseDue(mid string, from peer.ID, askedAt time.Time) {
+	if gs.iwantPromised == nil {
+		return
+	}
+	if at, open := gs.iwantPromised[mid][from]; !open || !at.Equal(askedAt) {
+		return
+	}
+	gs.notePromiseBreak(mid, from)
+	if at, ok := gs.iwantAsked[mid]; ok && at.Equal(askedAt) {
+		delete(gs.iwantAsked, mid)
+	}
+}
+
+// notePromiseBreak charges peer p with an unserved ask of mid, and parks it once its breaks
+// reach parkK.
+func (gs *GossipSubRouter) notePromiseBreak(mid string, p peer.ID) {
+	if peers := gs.iwantPromised[mid]; peers != nil {
+		delete(peers, p)
+		if len(peers) == 0 {
+			delete(gs.iwantPromised, mid)
+		}
+	}
+	if gs.parkBreaksCtr != nil {
+		gs.parkBreaksCtr.Add(1)
+	}
+	gs.parkBreaks[p]++
+	if gs.parkBreaks[p] >= gs.parkK {
+		if _, already := gs.parkedUntil[p]; !already && gs.parksCtr != nil {
+			gs.parksCtr.Add(1)
+		}
+		gs.parkedUntil[p] = time.Now().Add(gs.parkTTL)
+	}
+}
+
+// peerParked reports whether p's announcements are ignored now. An expired park is cleared when
+// it is next looked at.
+func (gs *GossipSubRouter) peerParked(p peer.ID) bool {
+	if gs.parkedUntil == nil {
+		return false
+	}
+	until, ok := gs.parkedUntil[p]
+	if !ok {
+		return false
+	}
+	if time.Now().After(until) {
+		delete(gs.parkedUntil, p)
+		return false
+	}
+	return true
+}
+
+// iwantDelivered runs as a message reaches Preprocess. The delivery keeps every open promise for
+// the id, so none of them is charged when its deadline comes, and the offer table forgets the id.
+// The id's ask record stays until its window passes: the discipline doesn't need it cleared, as
+// the seen cache stops any further ask.
+func (gs *GossipSubRouter) iwantDelivered(mid string) {
+	if gs.iwantPromised != nil {
+		delete(gs.iwantPromised, mid)
+	}
+	gs.clearOffers(mid)
+}
+
+// clearIWantAsked forgets the asks whose window has passed, and sweeps the offer table; called
+// from the heartbeat. An open promise of an ask it forgets keeps running to its own deadline.
+func (gs *GossipSubRouter) clearIWantAsked() {
+	if gs.iwantAsked == nil {
+		return
+	}
+	for mid, at := range gs.iwantAsked {
+		if time.Since(at) >= gs.iwantWindow {
+			delete(gs.iwantAsked, mid)
+		}
+	}
+	gs.sweepOffers()
+}
+
+// offerAtPeerBound reports whether p is at its bound of recorded ids.
+func (gs *GossipSubRouter) offerAtPeerBound(p peer.ID) bool {
+	bound := OfferPerPeer
+	if gs.offerPeerBound > 0 {
+		bound = gs.offerPeerBound
+	}
+	return gs.offerByPeer[p] >= bound
+}
+
+// offerCount adds d (1 or -1) to p's count of recorded ids. The count never goes below zero.
+func (gs *GossipSubRouter) offerCount(p peer.ID, d int) {
+	if d < 0 && gs.offerByPeer[p] <= 0 {
+		return
+	}
+	gs.offerByPeer[p] += d
+}
+
+// recordOffer notes that peer p announced mid, an id not yet seen, and when. The entry stays until
+// the id is delivered or the entry ages out.
+func (gs *GossipSubRouter) recordOffer(mid string, p peer.ID) {
+	if gs.offerTable == nil || gs.p.seenMessage(mid) {
+		return
+	}
+	if gs.offerAtPeerBound(p) {
+		if _, known := gs.offerTable[mid][p]; !known {
+			gs.noteOfferOutcome(mid, OfferRefusedPeerBound)
+		}
+		return
+	}
+	peers := gs.offerTable[mid]
+	if peers == nil {
+		peers = make(map[peer.ID]time.Time)
+		gs.offerTable[mid] = peers
+	} else if len(peers) >= OfferPerID {
+		if _, known := peers[p]; !known {
+			gs.noteOfferOutcome(mid, OfferRefusedIDBound)
+			return
+		}
+	}
+	if _, known := peers[p]; !known {
+		gs.offerCount(p, 1)
+		gs.noteOfferOutcome(mid, OfferRecorded)
+	}
+	peers[p] = time.Now()
+}
+
+// noteOfferOutcome hands the hook, if one is set, what became of a new pair.
+func (gs *GossipSubRouter) noteOfferOutcome(mid string, o OfferOutcome) {
+	if gs.offerOutcome != nil {
+		gs.offerOutcome(mid, o)
+	}
+}
+
+// clearOffers forgets an id: delivered, or with no announcer left.
+func (gs *GossipSubRouter) clearOffers(mid string) {
+	if gs.offerTable == nil {
+		return
+	}
+	for p := range gs.offerTable[mid] {
+		gs.offerCount(p, -1)
+	}
+	delete(gs.offerTable, mid)
+	delete(gs.offerTried, mid)
+}
+
+// sweepOffers ages out the entries older than offerTTL; called from the heartbeat.
+func (gs *GossipSubRouter) sweepOffers() {
+	if gs.offerTable == nil {
+		return
+	}
+	for mid, peers := range gs.offerTable {
+		for p, at := range peers {
+			if time.Since(at) >= offerTTL {
+				delete(peers, p)
+				gs.offerCount(p, -1)
+			}
+		}
+		if len(peers) == 0 {
+			gs.clearOffers(mid)
+		}
+	}
+}
+
+// retryOfferedPull runs on the event loop one window (and offerRetryLag) after an ask was let out.
+// If the id is still missing and no ask for it is in flight, it asks the best announcer in the
+// table that isn't parked: the first not yet tried, else the one tried longest ago, with the
+// announcers in the order of their peer ids. The ask goes out on its own, outside the peer's IHAVE
+// length allowance, and counts toward it.
+func (gs *GossipSubRouter) retryOfferedPull(mid string) {
+	if gs.offerTable == nil {
+		return
+	}
+	if gs.p.seenMessage(mid) {
+		gs.clearOffers(mid)
+		return
+	}
+	if at, ok := gs.iwantAsked[mid]; ok && time.Since(at) < gs.iwantWindow {
+		return // an ask is in flight; its own retry timer will fire
+	}
+	offers := gs.offerTable[mid]
+	if len(offers) == 0 {
+		return
+	}
+	cands := make([]peer.ID, 0, len(offers))
+	for p := range offers {
+		if gs.peerParked(p) {
+			continue
+		}
+		cands = append(cands, p)
+	}
+	if len(cands) == 0 {
+		return
+	}
+	sort.Slice(cands, func(i, j int) bool { return cands[i] < cands[j] })
+	tried := gs.offerTried[mid]
+	pick, found := peer.ID(""), false
+	var oldest time.Time
+	for _, p := range cands {
+		t, was := tried[p]
+		if !was {
+			pick, found = p, true
+			break
+		}
+		if !found || t.Before(oldest) {
+			pick, found, oldest = p, true, t
+		}
+	}
+	if !found || !gs.iwantAllowed(mid, pick) {
+		return
+	}
+	if gs.offerRetryCtr != nil {
+		gs.offerRetryCtr.Add(1)
+	}
+	gs.iasked[pick]++
+	gs.gossipTracer.AddPromise(pick, []string{mid})
+	gs.sendRPC(pick, rpcWithControl(nil, nil, []*pb.ControlIWant{{MessageIDs: []string{mid}}}, nil, nil, nil), false)
+}
