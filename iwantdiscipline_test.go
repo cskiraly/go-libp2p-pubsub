@@ -81,6 +81,9 @@ func TestIWantDisciplineOptions(t *testing.T) {
 		{"bound", []Option{WithIWantDiscipline(time.Second), WithOfferTable(nil), WithOfferPeerBound(3)}, true},
 		{"outcomes alone", []Option{WithIWantDiscipline(time.Second), WithOfferOutcomes(hook)}, false},
 		{"outcomes", []Option{WithIWantDiscipline(time.Second), WithOfferTable(nil), WithOfferOutcomes(hook)}, true},
+		{"pace", []Option{WithPacedGossip(time.Millisecond, 0)}, true},
+		{"pace no tick", []Option{WithPacedGossip(0, 0)}, false},
+		{"pace negative age", []Option{WithPacedGossip(time.Millisecond, -time.Millisecond)}, false},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			// The options are applied in order, as NewPubSub does, up to the first error.
@@ -109,7 +112,7 @@ func TestIHaveStockAsksEveryAnnouncer(t *testing.T) {
 		defer cancel()
 		ps, gs := disciplinedNode(t, ctx, "stock")
 		onLoopOf(t, ps, func() {
-			if gs.iwantAsked != nil || gs.offerTable != nil || gs.iwantPromised != nil {
+			if gs.iwantAsked != nil || gs.offerTable != nil || gs.iwantPromised != nil || gs.paced != nil {
 				t.Fatal("the discipline's state exists without its options")
 			}
 			a := askedIDs(gs.handleIHave(peer.ID("p1"), ihaveOf("stock", "m1")))

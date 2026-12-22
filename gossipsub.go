@@ -672,6 +672,8 @@ type GossipSubRouter struct {
 	offerPeerBound int                              // WithOfferPeerBound: the per-peer bound when above 0
 	offerRetryCtr  *atomic.Int64                    // optional, the application's: the retry timers' asks
 	offerOutcome   func(mid string, o OfferOutcome) // WithOfferOutcomes: what became of each new (id, announcer) pair
+
+	paced *pacedGossip // WithPacedGossip: the heartbeat's IHAVEs leave one per tick (pacedgossip.go)
 }
 
 var _ BatchPublisher = &GossipSubRouter{}
@@ -1426,6 +1428,9 @@ func (gs *GossipSubRouter) rpcs(msg *Message) iter.Seq2[peer.ID, *RPC] {
 			return // the hooks forward their topics
 		}
 		gs.mcache.Put(msg)
+		if gs.paced != nil {
+			gs.pacedBorn(gs.p.idGen.ID(msg))
+		}
 
 		from := msg.ReceivedFrom
 		topic := msg.GetTopic()
@@ -1996,6 +2001,7 @@ func (gs *GossipSubRouter) heartbeat() {
 
 	// advance the message history window
 	gs.mcache.Shift()
+	gs.sweepPaced()
 
 	gs.extensions.Heartbeat()
 }
@@ -2188,7 +2194,7 @@ func (gs *GossipSubRouter) emitGossip(topic string, exclude map[peer.ID]struct{}
 				gs.shuffleStrings(mids)
 				copy(peerMids, mids)
 			}
-			gs.enqueueGossip(p, &pb.ControlIHave{TopicID: &topic, MessageIDs: peerMids})
+			gs.gossipTo(p, topic, peerMids)
 		}
 	}
 
