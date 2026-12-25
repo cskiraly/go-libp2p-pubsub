@@ -9,6 +9,7 @@ import (
 
 	"github.com/libp2p/go-libp2p/core/host"
 	"github.com/libp2p/go-libp2p/core/peer"
+	"github.com/libp2p/go-libp2p/core/protocol"
 
 	pb "github.com/libp2p/go-libp2p-pubsub/pb"
 )
@@ -150,9 +151,137 @@ func TestPacedGossipShufflesTopics(t *testing.T) {
 	}
 }
 
-// TestGossipsubPlusDelivers runs a sparse network with every option on, as the Gossipsub-Plus arm
-// does (discipline, offer table and bound, park at k = 1, paced gossip), and with none, and expects
-// every message at every node in both. With small meshes most nodes get each message by gossip, so
+// TestPacedGossipByPeer checks how the heartbeat's gossip is spread by peer: one bundle a peer with
+// every topic, as many peers at each tick as at any other, and no id that the peer holds.
+func TestPacedGossipByPeer(t *testing.T) {
+	hb := 1600 * time.Millisecond // 16 ticks of 100 ms
+	t0 := time.Unix(1000, 0)
+	const topics = 3
+	newGS := func(peers int) *GossipSubRouter {
+		gs := &GossipSubRouter{
+			params:   GossipSubParams{HeartbeatInterval: hb},
+			peers:    make(map[peer.ID]protocol.ID),
+			unwanted: make(map[peer.ID]map[checksum]int),
+			paced:    &pacedGossip{tick: hb / 16, byPeer: true, born: make(map[string]time.Time)},
+		}
+		// Topic by topic, as the heartbeat hands them over.
+		for k := range topics {
+			for i := range peers {
+				p := peer.ID(fmt.Sprintf("p%d", i))
+				gs.peers[p] = GossipSubID_v11
+				gs.paced.queue = append(gs.paced.queue, pacedJob{p: p, topic: fmt.Sprintf("t%d", k), mids: []string{"x", "y"}, at: t0})
+			}
+		}
+		gs.bundleGossip(t0)
+		return gs
+	}
+	perTick := func(gs *GossipSubRouter) []int {
+		n := make([]int, 16)
+		seen := make(map[peer.ID]bool)
+		for _, b := range gs.paced.bundles {
+			if seen[b.p] || len(b.jobs) != topics {
+				t.Fatalf("peer %s: seen before %v, %d topics; want one bundle with every topic", b.p, seen[b.p], len(b.jobs))
+			}
+			seen[b.p] = true
+			n[b.due.Sub(t0)/(hb/16)]++
+		}
+		return n
+	}
+	t.Run("every peer gets one bundle, spread evenly over the ticks, none dropped", func(t *testing.T) {
+		for _, peers := range []int{5, 16, 40, 92} {
+			gs := newGS(peers)
+			lo, hi := peers, 0
+			for _, n := range perTick(gs) {
+				lo, hi = min(lo, n), max(hi, n)
+			}
+			if len(gs.paced.bundles) != peers || hi-lo > 1 || gs.paced.dropped.Load() != 0 || len(gs.paced.queue) != 0 {
+				t.Fatalf("%d peers: %d bundles, %d to %d a tick, %d dropped, %d still queued", peers, len(gs.paced.bundles), lo, hi, gs.paced.dropped.Load(), len(gs.paced.queue))
+			}
+		}
+	})
+	t.Run("a bundle's IHAVEs leave out what the peer holds", func(t *testing.T) {
+		gs := newGS(1)
+		gs.unwanted["p0"] = map[checksum]int{computeChecksum("x"): 3}
+		ihave := gs.bundleIHaves(gs.paced.bundles[0])
+		if len(ihave) != topics || gs.paced.released.Load() != topics || gs.paced.releasedIDs.Load() != topics {
+			t.Fatalf("%d IHAVEs, %d released with %d ids, want %d each", len(ihave), gs.paced.released.Load(), gs.paced.releasedIDs.Load(), topics)
+		}
+		for _, h := range ihave {
+			if len(h.MessageIDs) != 1 || h.MessageIDs[0] != "y" {
+				t.Fatalf("topic %s offers %v, want y alone", h.GetTopicID(), h.MessageIDs)
+			}
+		}
+		gs.unwanted["p0"][computeChecksum("y")] = 3
+		if ihave := gs.bundleIHaves(gs.paced.bundles[0]); len(ihave) != 0 || gs.paced.emptied.Load() != topics {
+			t.Fatal("nothing left to offer must leave no IHAVE")
+		}
+	})
+}
+
+// TestPacedGossipByPeerDelivers checks that every message published to a topic reaches a peer outside
+// the mesh through gossip paced by peer: two hosts and no mesh (D = 0), so only IHAVE and IWANT can
+// carry it.
+func TestPacedGossipByPeerDelivers(t *testing.T) {
+	synctestTest(t, func(t *testing.T) {
+		ctx := t.Context()
+		params := DefaultGossipSubParams()
+		params.D, params.Dlo, params.Dhi, params.Dout, params.Dscore = 0, 0, 0, 0, 0
+		hosts := getDefaultHosts(t, 2)
+		tick := params.HeartbeatInterval / 16
+		mk := func(i int) *PubSub {
+			return getGossipsub(ctx, hosts[i], WithGossipSubParams(params), WithFloodPublish(false), WithPacedGossip(tick, 0), WithPacedGossipPeers())
+		}
+		a, b := mk(0), mk(1)
+		connect(t, hosts[0], hosts[1])
+		const topics = 3
+		var subs []*Subscription
+		for k := range topics {
+			if _, err := a.Subscribe(fmt.Sprintf("t%d", k)); err != nil {
+				t.Fatal(err)
+			}
+			s, err := b.Subscribe(fmt.Sprintf("t%d", k))
+			if err != nil {
+				t.Fatal(err)
+			}
+			subs = append(subs, s)
+		}
+		time.Sleep(2 * time.Second)
+		for k := range topics {
+			if err := a.Publish(fmt.Sprintf("t%d", k), []byte{byte(k)}); err != nil {
+				t.Fatal(err)
+			}
+		}
+		for k, s := range subs {
+			if m, err := s.Next(ctx); err != nil || m.Data[0] != byte(k) {
+				t.Fatalf("topic %d: %v %v", k, m, err)
+			}
+		}
+		// Topics whose messages fall in one heartbeat share an RPC, so there are fewer RPCs than IHAVEs.
+		if st, ok := a.PacedGossipStats(); !ok || st.Dropped != 0 || st.Released < topics || st.RPCs == 0 || st.RPCs >= st.Released {
+			t.Fatalf("stats %+v", st)
+		}
+	})
+}
+
+// TestPacedGossipPeersOption checks the option's preconditions.
+func TestPacedGossipPeersOption(t *testing.T) {
+	synctestTest(t, func(t *testing.T) {
+		ps := getGossipsub(t.Context(), getDefaultHosts(t, 1)[0])
+		if err := WithPacedGossipPeers()(ps); err == nil {
+			t.Error("accepted without WithPacedGossip")
+		}
+		if err := WithPacedGossip(time.Hour, time.Millisecond)(ps); err != nil {
+			t.Fatal(err)
+		}
+		if err := WithPacedGossipPeers()(ps); err == nil {
+			t.Error("accepted with a minimum age")
+		}
+	})
+}
+
+// TestGossipsubPlusDelivers runs a sparse network with the discipline, the offer table and its bound,
+// the park at k = 1 and paced gossip, and with none of them, and expects every message at every node
+// in both. With small meshes most nodes get each message by gossip, so
 // the asks, the retries and the pacer all run.
 func TestGossipsubPlusDelivers(t *testing.T) {
 	for _, plus := range []bool{false, true} {

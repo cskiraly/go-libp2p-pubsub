@@ -20,9 +20,12 @@ import (
 // still carrying them. A job not sent within a heartbeat is dropped: the next heartbeat's choice
 // replaces it. At its tick a job leaves out the ids its peer has told us it holds (IDONTWANT).
 //
-// The code is ported from the research build that measured it (Prysm's vendored pubsub fork,
-// pacedgossip.go), without its hose and topic-scope options. It is off by default; without it the
-// heartbeat's gossip leaves as before.
+// In many topics a node has more jobs than a heartbeat has ticks, and drops the rest.
+// WithPacedGossipPeers paces by peer instead: one RPC carries every topic's IHAVE for a peer, as the
+// heartbeat's flush does without pacing, and the peers are spread over the ticks of the heartbeat, so
+// nothing is dropped.
+//
+// Both are off by default; without them the heartbeat's gossip leaves as before.
 
 type pacedJob struct {
 	p     peer.ID
@@ -37,7 +40,18 @@ type pacedGossip struct {
 	born         map[string]time.Time
 	started      bool
 
+	byPeer  bool // WithPacedGossipPeers: the queue becomes bundles at the end of the heartbeat
+	bundles []pacedBundle
+
 	released, dropped, deferred, emptied atomic.Int64
+	rpcs, releasedIDs, droppedIDs        atomic.Int64
+}
+
+// pacedBundle is one peer's gossip of one heartbeat, sent in one RPC at the first tick from due on.
+type pacedBundle struct {
+	p    peer.ID
+	jobs []pacedJob
+	due  time.Time
 }
 
 // WithPacedGossip releases the heartbeat's gossip one IHAVE per tick instead of all at the
@@ -52,6 +66,25 @@ func WithPacedGossip(tick, minAge time.Duration) Option {
 			return fmt.Errorf("paced gossip needs a positive tick and a non-negative minimum age")
 		}
 		gs.paced = &pacedGossip{tick: tick, minAge: minAge, born: make(map[string]time.Time)}
+		return nil
+	}
+}
+
+// WithPacedGossipPeers paces by peer instead of by (peer, topic). A heartbeat's gossip for one peer
+// leaves in one RPC with every topic's IHAVE, and the peers, in random order, are spread evenly over
+// the heartbeat's ticks, the first ones at the heartbeat itself. Every peer that the heartbeat chose
+// gets its gossip. Requires WithPacedGossip first, without a minimum age, which holds back single
+// ids.
+func WithPacedGossipPeers() Option {
+	return func(ps *PubSub) error {
+		gs, ok := ps.rt.(*GossipSubRouter)
+		if !ok || gs.paced == nil {
+			return fmt.Errorf("paced gossip by peer requires WithPacedGossip first")
+		}
+		if gs.paced.minAge > 0 {
+			return fmt.Errorf("paced gossip by peer takes no minimum age")
+		}
+		gs.paced.byPeer = true
 		return nil
 	}
 }
@@ -120,13 +153,109 @@ func (gs *GossipSubRouter) startPacer() {
 	}()
 }
 
-// releaseGossip sends the oldest queued IHAVE that has ids to offer. Event loop.
+// spreadGossip gives every peer the heartbeat chose its tick, and sends the first tick's gossip. The
+// heartbeat calls it once it has handed all its gossip to gossipTo. Event loop.
+func (gs *GossipSubRouter) spreadGossip(now time.Time) {
+	if gs.paced == nil || !gs.paced.byPeer {
+		return
+	}
+	gs.bundleGossip(now)
+	gs.releaseBundles(now)
+}
+
+// bundleGossip groups the queued jobs by peer and spreads the peers, in random order, over the
+// heartbeat's ticks.
+func (gs *GossipSubRouter) bundleGossip(now time.Time) {
+	pg := gs.paced
+	byPeer := make(map[peer.ID][]pacedJob)
+	var peers []peer.ID
+	for _, j := range pg.queue {
+		if _, ok := byPeer[j.p]; !ok {
+			peers = append(peers, j.p)
+		}
+		byPeer[j.p] = append(byPeer[j.p], j)
+	}
+	pg.queue = nil
+	gs.shufflePeers(peers)
+	steps := max(1, int(gs.params.HeartbeatInterval/pg.tick))
+	for i, p := range peers {
+		step := i * steps / len(peers)
+		pg.bundles = append(pg.bundles, pacedBundle{p: p, jobs: byPeer[p], due: now.Add(time.Duration(step) * pg.tick)})
+	}
+}
+
+// releaseBundles sends the gossip of every peer whose tick has come. A bundle leaves at most one tick
+// short of a heartbeat after its ids were chosen, so they are still in the message cache.
+func (gs *GossipSubRouter) releaseBundles(now time.Time) {
+	pg := gs.paced
+	rest := pg.bundles[:0]
+	var due []pacedBundle
+	for _, b := range pg.bundles {
+		if b.due.After(now) {
+			rest = append(rest, b)
+		} else {
+			due = append(due, b)
+		}
+	}
+	clear(pg.bundles[len(rest):])
+	pg.bundles = rest
+	for _, b := range due {
+		if _, ok := gs.peers[b.p]; !ok {
+			for _, j := range b.jobs {
+				pg.drop(j)
+			}
+			continue
+		}
+		if ihave := gs.bundleIHaves(b); len(ihave) > 0 {
+			pg.rpcs.Add(1)
+			gs.sendRPC(b.p, rpcWithControl(nil, ihave, nil, nil, nil, nil), false)
+		}
+	}
+}
+
+// bundleIHaves is a bundle's IHAVEs, one a topic, without the ids the peer has said it holds.
+func (gs *GossipSubRouter) bundleIHaves(b pacedBundle) []*pb.ControlIHave {
+	pg := gs.paced
+	var ihave []*pb.ControlIHave
+	for _, j := range b.jobs {
+		mids := make([]string, 0, len(j.mids))
+		for _, mid := range j.mids {
+			if !gs.heldBy(j.p, mid) {
+				mids = append(mids, mid)
+			}
+		}
+		if len(mids) == 0 {
+			pg.emptied.Add(1)
+			continue
+		}
+		pg.released.Add(1)
+		pg.releasedIDs.Add(int64(len(mids)))
+		topic := j.topic
+		ihave = append(ihave, &pb.ControlIHave{TopicID: &topic, MessageIDs: mids})
+	}
+	return ihave
+}
+
+// drop counts a job that leaves no gossip.
+func (pg *pacedGossip) drop(j pacedJob) {
+	pg.dropped.Add(1)
+	pg.droppedIDs.Add(int64(len(j.mids)))
+}
+
+// releaseGossip runs at every tick. It sends the oldest queued IHAVE that has ids to offer, or, by
+// peer, the gossip of the peers whose tick has come. Event loop.
 func (gs *GossipSubRouter) releaseGossip() {
+	if gs.paced.byPeer {
+		gs.releaseBundles(time.Now())
+		return
+	}
 	j, mids, ok := gs.nextPaced(time.Now())
 	if !ok {
 		return
 	}
 	gs.paced.released.Add(1)
+	gs.paced.rpcs.Add(1)
+	gs.paced.releasedIDs.Add(int64(len(mids)))
 	topic := j.topic
 	gs.sendRPC(j.p, rpcWithControl(nil, []*pb.ControlIHave{{TopicID: &topic, MessageIDs: mids}}, nil, nil, nil, nil), false)
 }
@@ -140,11 +269,11 @@ func (gs *GossipSubRouter) nextPaced(now time.Time) (pacedJob, []string, bool) {
 		j := pg.queue[0]
 		pg.queue = pg.queue[1:]
 		if now.Sub(j.at) >= gs.params.HeartbeatInterval {
-			pg.dropped.Add(1)
+			pg.drop(j)
 			continue
 		}
 		if _, ok := gs.peers[j.p]; !ok {
-			pg.dropped.Add(1)
+			pg.drop(j)
 			continue
 		}
 		mids := make([]string, 0, len(j.mids))
@@ -192,11 +321,13 @@ func (gs *GossipSubRouter) sweepPaced() {
 	}
 }
 
-// PacedGossipStat is one node's paced-gossip counters: the IHAVEs sent, the jobs dropped as stale
-// or to a peer gone, the ticks a job with only young ids was put back, and the jobs left with
-// nothing to offer.
+// PacedGossipStat is one node's paced-gossip counters. Released counts the IHAVEs sent, Dropped the
+// jobs that were stale or whose peer was gone, Deferred the ticks at which a job with only young ids
+// was put back, and Emptied the jobs left with nothing to offer. RPCs counts the RPCs that the
+// IHAVEs left in, and ReleasedIDs and DroppedIDs the ids of the jobs released and dropped.
 type PacedGossipStat struct {
 	Released, Dropped, Deferred, Emptied int64
+	RPCs, ReleasedIDs, DroppedIDs        int64
 }
 
 // PacedGossipStats reads the counters; ok is false when gossip is not paced. Safe from any
@@ -207,5 +338,8 @@ func (p *PubSub) PacedGossipStats() (PacedGossipStat, bool) {
 		return PacedGossipStat{}, false
 	}
 	pg := gs.paced
-	return PacedGossipStat{Released: pg.released.Load(), Dropped: pg.dropped.Load(), Deferred: pg.deferred.Load(), Emptied: pg.emptied.Load()}, true
+	return PacedGossipStat{
+		Released: pg.released.Load(), Dropped: pg.dropped.Load(), Deferred: pg.deferred.Load(), Emptied: pg.emptied.Load(),
+		RPCs: pg.rpcs.Load(), ReleasedIDs: pg.releasedIDs.Load(), DroppedIDs: pg.droppedIDs.Load(),
+	}, true
 }

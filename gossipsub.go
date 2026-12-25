@@ -2028,6 +2028,9 @@ func (gs *GossipSubRouter) heartbeat() {
 	}
 	gs.emitShuffled(held)
 
+	// under WithPacedGossipPeers, spread the peers chosen over the ticks until the next heartbeat
+	gs.spreadGossip(time.Now())
+
 	// send coalesced GRAFT/PRUNE messages (will piggyback gossip)
 	gs.sendGraftPrune(tograft, toprune, noPX)
 
