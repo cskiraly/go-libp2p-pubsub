@@ -681,6 +681,9 @@ type GossipSubRouter struct {
 
 	paced *pacedGossip // WithPacedGossip: the heartbeat's IHAVEs leave one per tick (pacedgossip.go)
 
+	pushPull      *pushPull      // WithPushPull (pushpull.go)
+	announceLimit *announceLimit // WithAnnounceLimit (pushpull.go)
+
 	limits controlLimits // the limits on a peer's control messages (controllimits.go)
 
 	ownGossip    *ownGossip         // WithOwnGossipAfterPush (owngossip.go)
@@ -861,6 +864,9 @@ func (gs *GossipSubRouter) OnClosedOutboundStream(p peer.ID) {
 	delete(gs.outbound, p)
 	delete(gs.unwanted, p)
 	gs.requestPeerGone(p)
+	if gs.announceLimit != nil {
+		delete(gs.announceLimit.sent, p)
+	}
 	if gs.hooks != nil {
 		gs.hooks.PeerDown(p)
 	}
@@ -1471,6 +1477,7 @@ func (gs *GossipSubRouter) rpcs(msg *Message) iter.Seq2[peer.ID, *RPC] {
 		topic := msg.GetTopic()
 
 		tosend := make(map[peer.ID]struct{})
+		var announce []peer.ID // mesh peers that get an IHAVE in place of the message (WithPushPull)
 
 		// any peers in the topic?
 		tmap, ok := gs.p.topics[topic]
@@ -1508,7 +1515,8 @@ func (gs *GossipSubRouter) rpcs(msg *Message) iter.Seq2[peer.ID, *RPC] {
 				gmap = gs.getFanoutPeersForPublishing(topic)
 			}
 
-			csum := computeChecksum(gs.p.idGen.ID(msg))
+			mid := gs.p.idGen.ID(msg)
+			csum := computeChecksum(mid)
 			for p := range gmap {
 				// Check if it has already received an IDONTWANT for the message.
 				// If so, don't send it to the peer
@@ -1519,6 +1527,9 @@ func (gs *GossipSubRouter) rpcs(msg *Message) iter.Seq2[peer.ID, *RPC] {
 					continue
 				}
 				tosend[p] = struct{}{}
+			}
+			if gs.pushPull != nil && gs.pushPull.match(topic) && from != gs.p.host.ID() {
+				announce = gs.pushOrAnnounce(msg, mid, gmap, tosend)
 			}
 		}
 
@@ -1533,6 +1544,16 @@ func (gs *GossipSubRouter) rpcs(msg *Message) iter.Seq2[peer.ID, *RPC] {
 			}
 
 			if !yield(pid, out) {
+				return
+			}
+		}
+
+		for _, pid := range announce {
+			if gs.iSupportSendingPartial(topic) && gs.peerRequestsPartial(pid, topic) {
+				continue
+			}
+			ihave := []*pb.ControlIHave{{TopicID: &topic, MessageIDs: []string{gs.p.idGen.ID(msg)}}}
+			if !yield(pid, rpcWithControl(nil, ihave, nil, nil, nil, nil)) {
 				return
 			}
 		}
@@ -1723,6 +1744,7 @@ func (gs *GossipSubRouter) doDropRPC(rpc *RPC, p peer.ID, reason string) {
 }
 
 func (gs *GossipSubRouter) doSendRPC(rpc *RPC, p peer.ID, q *rpcQueue, urgent bool) {
+	gs.noteAnnounceSent(p, rpc.GetControl())
 	var err error
 	if urgent {
 		err = q.UrgentPush(rpc, false)
