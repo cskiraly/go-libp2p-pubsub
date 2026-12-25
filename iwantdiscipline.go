@@ -156,7 +156,8 @@ func WithOfferOutcomes(hook func(mid string, o OfferOutcome)) Option {
 }
 
 // WithOfferPeerBound sets the offer table's per-peer bound, the number of undelivered ids the
-// table records one peer for, in place of OfferPerPeer. Requires WithOfferTable first.
+// table records one peer for, in place of OfferPerPeer. A peer at its bound isn't asked for further
+// ids that it announces. Requires WithOfferTable first.
 func WithOfferPeerBound(n int) Option {
 	return func(ps *PubSub) error {
 		gs, ok := ps.rt.(*GossipSubRouter)
@@ -191,11 +192,11 @@ func WithoutOfferIDBound() Option {
 	}
 }
 
-// The offer table's bounds. A peer at its bound of undelivered ids is not recorded for more (in a
-// node built for production that refusal is what a score would count: 70 peers of 256 entries are
-// about 1 MB at worst), and an id keeps at most OfferPerID announcers. Entries also age out after
-// offerTTL, swept at the heartbeat, so ids that are never delivered can't pile up and blind the
-// table to honest offers.
+// The offer table's bounds. A peer at its bound of undelivered ids is not recorded for more, nor
+// asked for them when it announces them (in a node built for production that refusal is what a score
+// would count: 70 peers of 256 entries are about 1 MB at worst), and an id keeps at most OfferPerID
+// announcers. Entries also age out after offerTTL, swept at the heartbeat, so ids that are never
+// delivered can't pile up and blind the table to honest offers.
 const (
 	// OfferPerPeer is the default per-peer bound (WithOfferPeerBound replaces it).
 	OfferPerPeer = 256
@@ -233,7 +234,9 @@ func (gs *GossipSubRouter) handleIHaveDisciplined(p peer.ID, ctl *pb.ControlMess
 			if gs.p.seenMessage(mid) {
 				continue
 			}
-			gs.recordOffer(mid, topic, p)
+			if !gs.recordOffer(mid, topic, p) {
+				continue
+			}
 			if gs.keepsParkedOffers() && gs.peerParked(p) {
 				// The offer is stored. The peer is asked now only if no request for the id is
 				// out and no other peer offers it.
@@ -446,34 +449,39 @@ func (gs *GossipSubRouter) offerCount(p peer.ID, d int) {
 }
 
 // recordOffer notes that peer p announced mid, an id of topic not yet seen, and when. The entry
-// stays until the id is delivered or the entry ages out.
-func (gs *GossipSubRouter) recordOffer(mid, topic string, p peer.ID) {
-	if gs.offerTable == nil || gs.p.seenMessage(mid) {
-		return
-	}
-	if gs.offerAtPeerBound(p) {
-		if _, known := gs.offerTable[mid][p]; !known {
-			gs.noteOfferOutcome(mid, OfferRefusedPeerBound)
-		}
-		return
+// stays until the id is delivered or the entry ages out, and a new announcement renews it. It
+// reports whether p may be asked for mid because of this announcement. That is not so if p is at its
+// bound and the table refuses the pair: what the router keeps about an ask goes with the id's
+// entry, so without an entry it would stay forever. An id that has too many announcers has one, and
+// p may be asked for it.
+func (gs *GossipSubRouter) recordOffer(mid, topic string, p peer.ID) bool {
+	if gs.offerTable == nil {
+		return true
 	}
 	peers := gs.offerTable[mid]
+	if _, known := peers[p]; known {
+		peers[p] = time.Now()
+		return true
+	}
+	if gs.offerAtPeerBound(p) {
+		gs.noteOfferOutcome(mid, OfferRefusedPeerBound)
+		return false
+	}
 	if peers == nil {
 		peers = make(map[peer.ID]time.Time)
 		gs.offerTable[mid] = peers
 		gs.offerTopic[mid] = topic
 	} else if len(peers) >= OfferPerID && !gs.offerNoIDBound {
-		if _, known := peers[p]; !known && !gs.replaceFailed(mid, p) {
+		if !gs.replaceFailed(mid, p) {
 			gs.noteOfferOutcome(mid, OfferRefusedIDBound)
-			return
+			return true
 		}
 	}
-	if _, known := peers[p]; !known {
-		gs.offerCount(p, 1)
-		gs.reqOrder.announced(mid)
-		gs.noteOfferOutcome(mid, OfferRecorded)
-	}
+	gs.offerCount(p, 1)
+	gs.reqOrder.announced(mid)
+	gs.noteOfferOutcome(mid, OfferRecorded)
 	peers[p] = time.Now()
+	return true
 }
 
 // noteOfferOutcome hands the hook, if one is set, what became of a new pair.

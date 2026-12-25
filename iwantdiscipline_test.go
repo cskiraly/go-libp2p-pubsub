@@ -3,6 +3,7 @@ package pubsub
 import (
 	"context"
 	"fmt"
+	"slices"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -249,6 +250,41 @@ func TestOfferTableBounds(t *testing.T) {
 			}
 			if len(gs.offerTable["z"]) != OfferPerID || outcomes != [3]int{2 + OfferPerID, 1, 1} {
 				t.Fatalf("per-id bound %d: %d announcers, outcomes %v", OfferPerID, len(gs.offerTable["z"]), outcomes)
+			}
+		})
+	})
+}
+
+// TestOfferTableRefusedAtPeerBound: an id that the table refuses because its announcer is at the
+// bound isn't asked for, so it leaves nothing behind, while an offer the table holds is renewed at
+// the bound too.
+func TestOfferTableRefusedAtPeerBound(t *testing.T) {
+	synctestTest(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		ps, gs := disciplinedNode(t, ctx, "d", WithIWantDiscipline(200*time.Millisecond), WithOfferTable(nil), WithOfferPeerBound(2))
+		p1, p2 := peer.ID("p1"), peer.ID("p2")
+		onLoopOf(t, ps, func() {
+			if got := askedIDs(gs.handleIHave(p1, ihaveOf("d", "a", "b", "c"))); len(got) != 2 || slices.Contains(got, "c") {
+				t.Fatalf("asked %v of a peer with room for a and b", got)
+			}
+			if got := askedIDs(gs.handleIHave(p2, ihaveOf("d", "c"))); fmt.Sprint(got) != "[c]" {
+				t.Fatalf("asked %v of a peer below its bound, want c", got)
+			}
+			gs.iwantDelivered("c")
+		})
+		time.Sleep(offerTTL / 2)
+		onLoopOf(t, ps, func() { gs.handleIHave(p1, ihaveOf("d", "a")) })
+		time.Sleep(offerTTL/2 + 2*GossipSubHeartbeatInterval)
+		onLoopOf(t, ps, func() {
+			if _, kept := gs.offerTable["a"][p1]; !kept || len(gs.offerTable) != 1 {
+				t.Fatalf("want only the renewed offer of a, got %v", gs.offerTable)
+			}
+		})
+		time.Sleep(offerTTL)
+		onLoopOf(t, ps, func() {
+			if len(gs.offerTable) != 0 || len(gs.offerTried) != 0 || gs.offerByPeer[p1] != 0 {
+				t.Fatalf("after the TTL: table %v, tried %v, count %d", gs.offerTable, gs.offerTried, gs.offerByPeer[p1])
 			}
 		})
 	})
