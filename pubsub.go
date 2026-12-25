@@ -311,6 +311,8 @@ type RPC struct {
 
 	// unexported on purpose, not sending this over the wire
 	from peer.ID
+	// answer is set when Publish holds the answers to the peer's IWANT.
+	answer bool
 	// done, if set, is told the outcome of the RPC's write (HookHandle.Send).
 	done func(error)
 }

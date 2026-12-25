@@ -2,6 +2,7 @@ package pubsub
 
 import (
 	"fmt"
+	"slices"
 
 	"github.com/libp2p/go-libp2p/core/peer"
 )
@@ -50,12 +51,41 @@ func (mc *MessageCache) SetMsgIdFn(msgID func(*Message) string) {
 type CacheEntry struct {
 	mid   string
 	topic string
+	quiet bool // GetGossipIDs leaves it out (PutQuiet)
 }
 
 func (mc *MessageCache) Put(msg *Message) {
 	mid := mc.msgID(msg)
 	mc.msgs[mid] = msg
 	mc.history[0] = append(mc.history[0], CacheEntry{mid: mid, topic: msg.GetTopic()})
+}
+
+// PutQuiet caches msg like Put, to answer IWANTs, but keeps it out of GetGossipIDs until Announce.
+func (mc *MessageCache) PutQuiet(msg *Message) {
+	mid := mc.msgID(msg)
+	mc.msgs[mid] = msg
+	mc.history[0] = append(mc.history[0], CacheEntry{mid: mid, topic: msg.GetTopic(), quiet: true})
+}
+
+// Announce gives a message cached with PutQuiet to GetGossipIDs from now on, as if Put had just cached
+// it: it is announced for as long, and kept for as long. A message no longer cached is left alone.
+func (mc *MessageCache) Announce(mid string) { mc.renew(mid, false) }
+
+// Keep makes a message cached with PutQuiet as young as one just cached, still unannounced.
+func (mc *MessageCache) Keep(mid string) { mc.renew(mid, true) }
+
+// renew moves a message cached with PutQuiet to the newest entries, quiet or not.
+func (mc *MessageCache) renew(mid string, quiet bool) {
+	for i, entries := range mc.history {
+		for k, entry := range entries {
+			if entry.mid == mid && entry.quiet {
+				entry.quiet = quiet
+				mc.history[i] = slices.Delete(entries, k, k+1)
+				mc.history[0] = append(mc.history[0], entry)
+				return
+			}
+		}
+	}
 }
 
 func (mc *MessageCache) Get(mid string) (*Message, bool) {
@@ -83,7 +113,7 @@ func (mc *MessageCache) GetGossipIDs(topic string) []string {
 	var mids []string
 	for _, entries := range mc.history[:mc.gossip] {
 		for _, entry := range entries {
-			if entry.topic == topic {
+			if entry.topic == topic && !entry.quiet {
 				mids = append(mids, entry.mid)
 			}
 		}

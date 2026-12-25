@@ -681,6 +681,9 @@ type GossipSubRouter struct {
 
 	paced *pacedGossip // WithPacedGossip: the heartbeat's IHAVEs leave one per tick (pacedgossip.go)
 
+	ownGossip    *ownGossip         // WithOwnGossipAfterPush (owngossip.go)
+	ownPushTrace func(OwnPushAhead) // WithOwnPushTrace (ownpush.go)
+
 	// Injected faults (faults.go).
 	pushWithheld       func(peer.ID) bool // WithPushWithheld: the peers this node pushes nothing to
 	pushesWithheldCtr  *atomic.Int64      // optional, the application's: pushes held back
@@ -1008,6 +1011,7 @@ func (gs *GossipSubRouter) HandleRPC(rpc *RPC) {
 	}
 
 	out := rpcWithControl(iWantResponses, nil, iwant, nil, prune, nil)
+	out.answer = len(iWantResponses) > 0
 	gs.sendRPC(rpc.from, out, false)
 }
 
@@ -1060,6 +1064,7 @@ func (gs *GossipSubRouter) handleIHave(p peer.ID, ctl *pb.ControlMessage) []*pb.
 				break checkIwantMsgsLoop
 			}
 
+			gs.ownShown(p, mid)
 			if gs.p.seenMessage(mid) {
 				continue
 			}
@@ -1313,6 +1318,7 @@ mainIDWLoop:
 				}
 			}
 			unwanted[computeChecksum(mid)] = gs.params.IDontWantMessageTTL
+			gs.ownShown(p, mid)
 		}
 	}
 }
@@ -1420,6 +1426,9 @@ func (gs *GossipSubRouter) connector() {
 }
 
 func (gs *GossipSubRouter) PublishBatch(messages []*Message, opts *BatchPublishOptions) {
+	if len(messages) > 0 {
+		gs.traceOwnPush(messages[0])
+	}
 	strategy := opts.Strategy
 	for _, msg := range messages {
 		msgID := gs.p.idGen.ID(msg)
@@ -1434,6 +1443,7 @@ func (gs *GossipSubRouter) PublishBatch(messages []*Message, opts *BatchPublishO
 }
 
 func (gs *GossipSubRouter) Publish(msg *Message) {
+	gs.traceOwnPush(msg)
 	for p, rpc := range gs.rpcs(msg) {
 		gs.sendRPC(p, rpc, false)
 	}
@@ -1444,7 +1454,7 @@ func (gs *GossipSubRouter) rpcs(msg *Message) iter.Seq2[peer.ID, *RPC] {
 		if gs.claimed(msg.GetTopic()) {
 			return // the hooks forward their topics
 		}
-		gs.mcache.Put(msg)
+		gs.cacheMessage(msg)
 		if gs.paced != nil {
 			gs.pacedBorn(gs.p.idGen.ID(msg))
 		}
@@ -1686,6 +1696,7 @@ func (gs *GossipSubRouter) sendRPC(p peer.ID, out *RPC, urgent bool) {
 
 	// Potentially split the RPC into multiple RPCs that are below the max message size
 	for rpc := range out.split(gs.p.maxMessageSize, gs.p.maxControlMessageSize) {
+		rpc.answer = out.answer
 		if dropIfOversized(rpc) {
 			continue
 		}
@@ -1777,6 +1788,9 @@ func (gs *GossipSubRouter) heartbeat() {
 
 	// ask again for the ids that a limit stopped, now that the limits are reset
 	gs.sweepRequests()
+
+	// let the own messages whose pushes have left join this heartbeat's gossip
+	gs.releaseOwnGossip()
 
 	if gs.hooks != nil {
 		gs.hooks.Heartbeat()

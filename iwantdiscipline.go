@@ -229,6 +229,7 @@ func (gs *GossipSubRouter) handleIHaveDisciplined(p peer.ID, ctl *pb.ControlMess
 				gs.logger.Debug("IHAVE: peer has sent IHAVE on topic with too many messages; ignoring remaining msgs", "peer", p, "topic", topic, "messageCount", len(ihave.MessageIDs))
 				break
 			}
+			gs.ownShown(p, mid)
 			if gs.p.seenMessage(mid) {
 				continue
 			}

@@ -52,6 +52,8 @@ type rpcQueue struct {
 	// Mutex used to access queue
 	queueMu sync.Mutex
 	queue   priorityQueue
+	// writing is the RPC that Pop returned last, until the writer comes back for the next one.
+	writing *RPC
 
 	closed  bool
 	maxSize int
@@ -108,6 +110,7 @@ func (q *rpcQueue) Pop(ctx context.Context) (*RPC, error) {
 	q.queueMu.Lock()
 	defer q.queueMu.Unlock()
 
+	q.writing = nil
 	if q.closed {
 		return nil, ErrQueueClosed
 	}
@@ -133,6 +136,7 @@ func (q *rpcQueue) Pop(ctx context.Context) (*RPC, error) {
 		}
 	}
 	rpc := q.queue.Pop()
+	q.writing = rpc
 	q.spaceAvailable.Signal()
 	return rpc, nil
 }
