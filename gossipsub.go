@@ -1510,8 +1510,8 @@ func (gs *GossipSubRouter) rpcs(msg *Message) iter.Seq2[peer.ID, *RPC] {
 			}
 
 			// gossipsub peers
-			gmap, ok := gs.mesh[topic]
-			if !ok {
+			gmap, inMesh := gs.mesh[topic]
+			if !inMesh {
 				// we are not in the mesh for topic, use fanout peers
 				gmap = gs.getFanoutPeersForPublishing(topic)
 			}
@@ -1529,7 +1529,7 @@ func (gs *GossipSubRouter) rpcs(msg *Message) iter.Seq2[peer.ID, *RPC] {
 				}
 				tosend[p] = struct{}{}
 			}
-			if gs.pushPull != nil && gs.pushPull.match(topic) && from != gs.p.host.ID() {
+			if gs.pushPull != nil && inMesh && gs.pushPull.match(topic) && from != gs.p.host.ID() {
 				announce = gs.pushOrAnnounce(msg, mid, gmap, tosend)
 			}
 		}

@@ -82,6 +82,60 @@ func TestPushPullSplit(t *testing.T) {
 	}
 }
 
+// TestPushPullScope checks that a relay pushes to the mesh peers that speak gossipsub v1.1 on top of its
+// budget, and that a router outside the topic's mesh pushes to all its fanout peers.
+func TestPushPullScope(t *testing.T) {
+	peers := []peer.ID{"a", "b", "c", "d", "e", "f"}
+	old := map[peer.ID]bool{"b": true, "e": true}
+	const r = 1
+	forward := func(t *testing.T, fanout bool) (pushed, offered map[peer.ID]int) {
+		pushed, offered = make(map[peer.ID]int), make(map[peer.ID]int)
+		ownGossipNode(t, []Option{WithPushPull(anyTopic, r)}, peers, func(_ *PubSub, gs *GossipSubRouter, q map[peer.ID]*rpcQueue) {
+			defer meshOf(gs, "t", peers)()
+			for p := range old {
+				gs.peers[p] = GossipSubID_v11
+			}
+			if fanout {
+				gs.fanout["t"] = gs.mesh["t"]
+				delete(gs.mesh, "t")
+				defer delete(gs.fanout, "t")
+			}
+			gs.Publish(relayed(gs, "t", "message"))
+			for _, p := range peers {
+				pushed[p], offered[p] = drain(t, q[p])
+			}
+		})
+		return pushed, offered
+	}
+	t.Run("a mesh with v1.1 peers", func(t *testing.T) {
+		synctestTest(t, func(t *testing.T) {
+			pushed, offered := forward(t, false)
+			budget := 0
+			for _, p := range peers {
+				if pushed[p]+offered[p] != 1 || old[p] && pushed[p] != 1 {
+					t.Errorf("peer %s (v1.1: %v): %d messages and %d IHAVEs", p, old[p], pushed[p], offered[p])
+				}
+				if !old[p] {
+					budget += pushed[p]
+				}
+			}
+			if budget != r {
+				t.Errorf("%d pushes to the peers that speak v1.2, want %d", budget, r)
+			}
+		})
+	})
+	t.Run("fanout", func(t *testing.T) {
+		synctestTest(t, func(t *testing.T) {
+			pushed, offered := forward(t, true)
+			for _, p := range peers {
+				if pushed[p] != 1 || offered[p] != 0 {
+					t.Errorf("fanout peer %s: %d messages and %d IHAVEs, want the message", p, pushed[p], offered[p])
+				}
+			}
+		})
+	})
+}
+
 // TestPushPullRank checks that routers choose different peers for one message, that a router chooses
 // different peers for different messages, and that neither the sender nor the publisher takes a place in
 // the budget.

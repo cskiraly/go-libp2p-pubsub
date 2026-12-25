@@ -26,6 +26,12 @@ import (
 // relays push one message to different peers, and one relay pushes two messages to different peers. The
 // publisher pushes to its whole mesh, since no other node can answer a request yet.
 //
+// The split applies to the mesh only, and in it to the peers that speak gossipsub v1.2 or later. An older
+// peer can't send an IDONTWANT, so it doesn't follow these rules, and it gets the message as gossipsub
+// sends it, on top of the r pushes. So do the fanout peers of a router that isn't in the topic's mesh. A
+// peer that speaks v1.2 doesn't say whether it follows the rules, so a network should turn push-pull on
+// for all its nodes together.
+//
 // A receiver ignores a peer's IHAVEs past MaxIHaveMessages RPCs in a heartbeat (controllimits.go), and a
 // mesh peer that ignores the announcement doesn't learn that this node has the message.
 // WithAnnounceLimit counts the IHAVEs sent to each peer, and pushes the message where the peer might
@@ -38,8 +44,9 @@ type pushPull struct {
 }
 
 // WithPushPull forwards the messages of the topics that match accepts by push and pull: to r mesh peers
-// at the most by push, and to the rest of the mesh by an immediate IHAVE. Under flood publishing the
-// node's own messages still go to every peer of the topic.
+// at the most by push, and to the rest of the mesh by an immediate IHAVE. Mesh peers that speak only
+// gossipsub v1.0 or v1.1 get the message by push, on top of the r. Under flood publishing the node's own
+// messages still go to every peer of the topic.
 func WithPushPull(match func(topic string) bool, r int) Option {
 	return func(ps *PubSub) error {
 		gs, ok := ps.rt.(*GossipSubRouter)
@@ -59,7 +66,8 @@ func WithPushPull(match func(topic string) bool, r int) Option {
 
 // pushOrAnnounce splits a relayed message's mesh peers in tosend into those that get it now, which stay
 // in tosend, and those that get an IHAVE for it, which it takes out and returns. mesh are the topic's
-// mesh peers. Direct and floodsub peers outside the mesh keep getting the message. Event loop.
+// mesh peers. Mesh peers without IDONTWANT, and direct and floodsub peers outside the mesh, keep getting
+// the message, and take no place in the budget. Event loop.
 func (gs *GossipSubRouter) pushOrAnnounce(msg *Message, mid string, mesh, tosend map[peer.ID]struct{}) (announce []peer.ID) {
 	delete(tosend, msg.ReceivedFrom)
 	delete(tosend, msg.GetFrom())
@@ -76,7 +84,7 @@ func (gs *GossipSubRouter) pushOrAnnounce(msg *Message, mid string, mesh, tosend
 	cands := make([]peer.ID, 0, len(tosend))
 	rank := make(map[peer.ID]uint64, len(tosend))
 	for p := range tosend {
-		if _, inMesh := mesh[p]; inMesh {
+		if _, inMesh := mesh[p]; inMesh && gs.feature(GossipSubFeatureIdontwant, gs.peers[p]) {
 			cands = append(cands, p)
 			rank[p] = pushRank(gs.p.host.ID(), mid, p)
 		}
