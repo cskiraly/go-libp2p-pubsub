@@ -677,6 +677,7 @@ type GossipSubRouter struct {
 
 	reqRules      *requestRules            // WithRequestRules (requestrules.go)
 	iwantMeasured map[string]time.Duration // its measured windows, by id; nil while the window is fixed
+	reqOrder      *requestOrder            // WithFailedPeersLast (requestorder.go)
 
 	paced *pacedGossip // WithPacedGossip: the heartbeat's IHAVEs leave one per tick (pacedgossip.go)
 
@@ -927,6 +928,7 @@ func (gs *GossipSubRouter) Preprocess(from peer.ID, msgs []*Message) {
 			// from the offer table.
 			mid := gs.p.idGen.ID(msg)
 			gs.noteResponse(mid, from, len(msg.GetData()))
+			gs.reqOrder.arrived(mid, msg.GetTopic())
 			gs.iwantDelivered(mid)
 		}
 		if len(msg.GetData()) < gs.params.IDontWantMessageThreshold {

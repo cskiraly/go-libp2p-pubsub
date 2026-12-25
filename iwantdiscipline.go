@@ -300,7 +300,7 @@ func (gs *GossipSubRouter) iwantAllowed(mid string, from peer.ID) bool {
 		m := mid
 		time.AfterFunc(gs.iwantWindowOf(mid)+offerRetryLag, func() {
 			select {
-			case gs.p.eval <- func() { gs.retryOfferedPull(m) }:
+			case gs.p.eval <- func() { gs.windowEnded(m, from) }:
 			case <-gs.p.ctx.Done():
 			}
 		})
@@ -469,6 +469,7 @@ func (gs *GossipSubRouter) recordOffer(mid, topic string, p peer.ID) {
 	}
 	if _, known := peers[p]; !known {
 		gs.offerCount(p, 1)
+		gs.reqOrder.announced(mid)
 		gs.noteOfferOutcome(mid, OfferRecorded)
 	}
 	peers[p] = time.Now()
@@ -492,6 +493,7 @@ func (gs *GossipSubRouter) clearOffers(mid string) {
 	delete(gs.offerTable, mid)
 	delete(gs.offerTried, mid)
 	delete(gs.offerTopic, mid)
+	gs.reqOrder.forget(mid)
 }
 
 // sweepOffers ages out the entries older than offerTTL; called from the heartbeat.
@@ -538,8 +540,8 @@ func (gs *GossipSubRouter) retryOfferedPull(mid string) {
 }
 
 // pickOffer chooses which announcer of mid to ask next, and records the ask: the first not yet
-// tried, else the one tried longest ago, with the announcers in the order of their peer ids. The
-// ask counts toward the peer's IHAVE length allowance. A parked peer is passed over; under
+// tried, with the announcers in the order of their peer ids (or as WithFailedPeersLast draws it),
+// else the one tried longest ago. The ask counts toward the peer's IHAVE length allowance. A parked peer is passed over; under
 // WithRequestRules' ParkedOffers it is asked when no other peer is left, and under RetryChecks a
 // peer that may not be asked now is passed over too.
 func (gs *GossipSubRouter) pickOffer(mid string) (pick peer.ID, ok bool) {
@@ -590,7 +592,7 @@ func (gs *GossipSubRouter) pickOffer(mid string) (pick peer.ID, ok bool) {
 		}
 	}
 	if len(untried) > 0 {
-		pick = untried[0]
+		pick = gs.chooseOffer(mid, untried)
 	}
 	if !gs.iwantAllowed(mid, pick) {
 		return "", false

@@ -259,6 +259,7 @@ func (gs *GossipSubRouter) noteRequest(mid string, p peer.ID) {
 		}
 	}
 	w, topic, again := gs.iwantWindowOf(mid), gs.offerTopic[mid], len(gs.offerTried[mid]) > 0
+	gs.reqOrder.asked(p, topic, again)
 	bin, _ := slices.BinarySearch(RequestWindowBounds[:], w)
 	r.windows[bin].Add(1)
 	r.countWindow(topic, bin, own, again)
@@ -295,6 +296,7 @@ func (gs *GossipSubRouter) noteResponse(mid string, p peer.ID, size int) {
 		delete(r.sent, mid)
 	}
 	took := time.Since(req.at)
+	gs.reqOrder.answered(p, req.topic, size, req.at, took)
 	r.responses.Add(1)
 	class, _ := slices.BinarySearch(AnswerSizeBounds[:], size)
 	bin, _ := slices.BinarySearch(AnswerTimeBounds[:], took)
@@ -429,6 +431,7 @@ func (gs *GossipSubRouter) requestPeerGone(p peer.ID) {
 		return
 	}
 	delete(r.peers, p)
+	gs.reqOrder.gone(p)
 	for mid, peers := range r.sent {
 		delete(peers, p)
 		if len(peers) == 0 {
