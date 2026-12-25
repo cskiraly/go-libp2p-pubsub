@@ -681,6 +681,8 @@ type GossipSubRouter struct {
 
 	paced *pacedGossip // WithPacedGossip: the heartbeat's IHAVEs leave one per tick (pacedgossip.go)
 
+	limits controlLimits // the limits on a peer's control messages (controllimits.go)
+
 	ownGossip    *ownGossip         // WithOwnGossipAfterPush (owngossip.go)
 	ownPushTrace func(OwnPushAhead) // WithOwnPushTrace (ownpush.go)
 
@@ -1030,13 +1032,17 @@ func (gs *GossipSubRouter) handleIHave(p peer.ID, ctl *pb.ControlMessage) []*pb.
 	}
 
 	// IHAVE flood protection
-	gs.peerhave[p]++
+	if gs.limits.countsTowardIHaveLimit(ctl) {
+		gs.peerhave[p]++
+	}
 	if gs.peerhave[p] > gs.params.MaxIHaveMessages {
 		gs.logger.Debug("IHAVE: peer has advertised too many times within this heartbeat interval; ignoring", "peer", p, "count", gs.peerhave[p])
+		gs.limits.ihavesIgnored(ctl)
 		return nil
 	}
 	if gs.iasked[p] >= gs.params.MaxIHaveLength {
 		gs.logger.Debug("IHAVE: peer has already advertised too many messages; ignoring", "peer", p, "messageCount", gs.iasked[p])
+		gs.limits.ihavesIgnored(ctl)
 		return nil
 	}
 
@@ -1293,6 +1299,7 @@ func (gs *GossipSubRouter) handleIDontWant(p peer.ID, ctl *pb.ControlMessage) {
 	// IDONTWANT flood protection
 	if gs.peerdontwant[p] >= gs.params.MaxIDontWantMessages {
 		gs.logger.Debug("IDONWANT: peer has advertised too many times within this heartbeat interval; ignoring", "peer", p, "count", gs.peerdontwant[p])
+		gs.limits.idontwants.Add(1)
 		return
 	}
 	gs.peerdontwant[p]++
@@ -1306,6 +1313,7 @@ mainIDWLoop:
 			// IDONTWANT flood protection
 			if totalUnwantedIds >= gs.params.MaxIDontWantLength {
 				gs.logger.Debug("IDONWANT: peer has advertised too many ids within this message; ignoring", "peer", p, "idCount", totalUnwantedIds)
+				gs.limits.idontwantsTruncated(idontwants, totalUnwantedIds)
 				break mainIDWLoop
 			}
 
