@@ -674,6 +674,12 @@ type GossipSubRouter struct {
 	offerOutcome   func(mid string, o OfferOutcome) // WithOfferOutcomes: what became of each new (id, announcer) pair
 
 	paced *pacedGossip // WithPacedGossip: the heartbeat's IHAVEs leave one per tick (pacedgossip.go)
+
+	// Injected faults (faults.go).
+	pushWithheld       func(peer.ID) bool // WithPushWithheld: the peers this node pushes nothing to
+	pushesWithheldCtr  *atomic.Int64      // optional, the application's: pushes held back
+	withholdAnswers    bool               // WithIWantWithholding: answer no IWANT
+	answersWithheldCtr *atomic.Int64      // optional, the application's: ids asked for and not answered
 }
 
 var _ BatchPublisher = &GossipSubRouter{}
@@ -1112,7 +1118,7 @@ func (gs *GossipSubRouter) handleIWant(p peer.ID, ctl *pb.ControlMessage) []*pb.
 		}
 	}
 
-	if len(ihave) == 0 {
+	if len(ihave) == 0 || gs.withholdsAnswer(len(ihave)) {
 		return nil
 	}
 
@@ -1478,6 +1484,9 @@ func (gs *GossipSubRouter) rpcs(msg *Message) iter.Seq2[peer.ID, *RPC] {
 				// Check if it has already received an IDONTWANT for the message.
 				// If so, don't send it to the peer
 				if _, ok := gs.unwanted[p][csum]; ok {
+					continue
+				}
+				if gs.withholdsPush(p) {
 					continue
 				}
 				tosend[p] = struct{}{}
