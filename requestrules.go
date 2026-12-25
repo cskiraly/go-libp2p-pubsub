@@ -23,8 +23,7 @@ import (
 //     the id.
 //   - RetryChecks looks at the peer before a retry: it has to be connected, at or above the gossip
 //     threshold, and within the number of ids one peer may be asked for in a heartbeat. An id that
-//     this last limit stops is asked for again when the heartbeat resets the limit. A peer's offers
-//     go when it disconnects.
+//     this last limit stops is asked for again when the heartbeat resets the limit.
 //   - ReplaceFailed lets a new announcer of an id take the place of one that didn't deliver, when
 //     the id has as many announcers as the table keeps.
 
@@ -423,8 +422,7 @@ func (gs *GossipSubRouter) replaceFailed(mid string, p peer.ID) bool {
 	return true
 }
 
-// requestPeerGone drops what the rules hold for a peer that disconnected, and under RetryChecks its
-// offers.
+// requestPeerGone drops what the rules hold for a peer that disconnected. forgetOffers drops its offers.
 func (gs *GossipSubRouter) requestPeerGone(p peer.ID) {
 	r := gs.reqRules
 	if r == nil {
@@ -436,20 +434,6 @@ func (gs *GossipSubRouter) requestPeerGone(p peer.ID) {
 		delete(peers, p)
 		if len(peers) == 0 {
 			delete(r.sent, mid)
-		}
-	}
-	if !r.RetryChecks {
-		return
-	}
-	for mid, offers := range gs.offerTable {
-		if _, ok := offers[p]; !ok {
-			continue
-		}
-		delete(offers, p)
-		gs.offerCount(p, -1)
-		r.goneOffers.Add(1)
-		if len(offers) == 0 {
-			gs.clearOffers(mid)
 		}
 	}
 }

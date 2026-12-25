@@ -394,6 +394,51 @@ func TestCommitmentParkDisconnect(t *testing.T) {
 	})
 }
 
+// TestCommitmentParkDisconnectOffers: with the offer table and no request rules, a peer that
+// disconnected isn't asked at a retry, so no promise is opened for it and no break is counted. The
+// other announcer is asked, and an announcement after the peer is back counts as a new offer.
+func TestCommitmentParkDisconnectOffers(t *testing.T) {
+	synctestTest(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		var breaks atomic.Int64
+		ps, gs := disciplinedNode(t, ctx, "d", WithIWantDiscipline(200*time.Millisecond), WithOfferTable(nil),
+			WithIHaveCommitmentPark(1, 400*time.Millisecond, 30*time.Second, &breaks, nil))
+		p1, p2 := peer.ID("p1"), peer.ID("p2")
+		onLoopOf(t, ps, func() {
+			gs.handleIHave(p1, ihaveOf("d", "alone"))
+			gs.handleIHave(p2, ihaveOf("d", "both"))
+			gs.handleIHave(p1, ihaveOf("d", "both"))
+		})
+		time.Sleep(50 * time.Millisecond)
+		onLoopOf(t, ps, func() {
+			gs.OnClosedOutboundStream(p1)
+			if len(gs.offerTable["alone"]) != 0 || len(gs.offerTable["both"]) != 1 || gs.offerByPeer[p1] != 0 {
+				t.Fatalf("after the disconnect: offers %v, p1's count %d; want p2's of both alone", gs.offerTable, gs.offerByPeer[p1])
+			}
+		})
+		time.Sleep(200 * time.Millisecond)
+		onLoopOf(t, ps, func() {
+			for mid, peers := range gs.iwantPromised {
+				if _, ok := peers[p1]; ok {
+					t.Fatalf("a retry of %s opened a promise for the peer that disconnected", mid)
+				}
+			}
+			if got := askedIDs(gs.handleIHave(p1, ihaveOf("d", "alone"))); fmt.Sprint(got) != "[alone]" || len(gs.offerTable["alone"]) != 1 {
+				t.Fatalf("after the peer is back: asked %v, offers %v; want its new offer asked for", got, gs.offerTable["alone"])
+			}
+			gs.iwantDelivered("alone")
+			gs.iwantDelivered("both")
+		})
+		time.Sleep(time.Second)
+		onLoopOf(t, ps, func() {
+			if breaks.Load() != 0 || gs.peerParked(p1) {
+				t.Fatalf("%d breaks, p1 parked %v; want none", breaks.Load(), gs.peerParked(p1))
+			}
+		})
+	})
+}
+
 // TestCommitmentParkKeepsDeadline: asking a peer again while its promise for the id is open keeps
 // the first deadline, so a silent sole announcer asked every window is still judged.
 func TestCommitmentParkKeepsDeadline(t *testing.T) {

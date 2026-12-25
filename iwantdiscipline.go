@@ -97,9 +97,10 @@ func WithIHaveCommitmentPark(k int, promise, ttl time.Duration, breaks, parks *a
 // ones it cannot act on. Announcers of an id not yet seen go into a table with the time of their
 // last IHAVE; every ask the discipline lets out arms a timer one window later, which asks the best
 // announcer in the table not yet tried for the id, or, once all were tried, the one tried longest
-// ago. Parked peers are passed over. A delivery of the id clears it from the table, and entries
-// older than offerTTL age out at the heartbeat. A relay announces an id once, so a node that
-// forgot the announcements it could not act on would have to wait for a heartbeat's gossip.
+// ago. Parked peers are passed over. A delivery of the id clears it from the table, entries older
+// than offerTTL age out at the heartbeat, and a peer's entries go when it disconnects. A relay
+// announces an id once, so a node that forgot the announcements it could not act on would have to
+// wait for a heartbeat's gossip.
 //
 // retries, when not nil, counts the asks the timers send. An ask that goes out for another reason, at
 // an announcement or at the heartbeat, is not counted. Requires WithIWantDiscipline first.
@@ -517,6 +518,24 @@ func (gs *GossipSubRouter) clearOffers(mid string) {
 	delete(gs.offerTried, mid)
 	delete(gs.offerTopic, mid)
 	gs.reqOrder.forget(mid)
+}
+
+// forgetOffers drops the offers of a peer that disconnected, with or without WithRequestRules. A retry
+// that asked it would send nothing, and would open a promise that the peer can't keep.
+func (gs *GossipSubRouter) forgetOffers(p peer.ID) {
+	for mid, offers := range gs.offerTable {
+		if _, ok := offers[p]; !ok {
+			continue
+		}
+		delete(offers, p)
+		gs.offerCount(p, -1)
+		if gs.reqRules != nil {
+			gs.reqRules.goneOffers.Add(1)
+		}
+		if len(offers) == 0 {
+			gs.clearOffers(mid)
+		}
+	}
 }
 
 // sweepOffers ages out the entries older than offerTTL; called from the heartbeat.

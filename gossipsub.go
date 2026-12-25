@@ -864,6 +864,7 @@ func (gs *GossipSubRouter) OnClosedOutboundStream(p peer.ID) {
 	delete(gs.outbound, p)
 	delete(gs.unwanted, p)
 	gs.forgetPromises(p)
+	gs.forgetOffers(p)
 	gs.requestPeerGone(p)
 	if gs.announceLimit != nil {
 		delete(gs.announceLimit.sent, p)
