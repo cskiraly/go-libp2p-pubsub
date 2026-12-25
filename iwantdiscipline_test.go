@@ -354,6 +354,46 @@ func TestCommitmentParkParksAfterBreak(t *testing.T) {
 	})
 }
 
+// TestCommitmentParkDisconnect: a disconnect closes the peer's open promises and no other peer's, and
+// an ask after the peer is back is judged at its own deadline, not at the earlier ask's.
+func TestCommitmentParkDisconnect(t *testing.T) {
+	synctestTest(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		var breaks atomic.Int64
+		ps, gs := disciplinedNode(t, ctx, "d", WithIWantDiscipline(200*time.Millisecond),
+			WithIHaveCommitmentPark(1, 400*time.Millisecond, 30*time.Second, &breaks, nil))
+		p1, p2 := peer.ID("p1"), peer.ID("p2")
+		judged := func(when string, want int64, parked1, parked2 bool) {
+			t.Helper()
+			onLoopOf(t, ps, func() {
+				if breaks.Load() != want || gs.peerParked(p1) != parked1 || gs.peerParked(p2) != parked2 {
+					t.Fatalf("%s: %d breaks, p1 parked %v, p2 parked %v; want %d, %v, %v",
+						when, breaks.Load(), gs.peerParked(p1), gs.peerParked(p2), want, parked1, parked2)
+				}
+			})
+		}
+		onLoopOf(t, ps, func() {
+			gs.handleIHave(p1, ihaveOf("d", "m1"))
+			gs.handleIHave(p2, ihaveOf("d", "m2"))
+		})
+		time.Sleep(50 * time.Millisecond)
+		onLoopOf(t, ps, func() { gs.OnClosedOutboundStream(p1) })
+		time.Sleep(160 * time.Millisecond)
+		onLoopOf(t, ps, func() {
+			if got := askedIDs(gs.handleIHave(p1, ihaveOf("d", "m1"))); fmt.Sprint(got) != "[m1]" {
+				t.Fatalf("after the peer is back: asked %v, want m1", got)
+			}
+		})
+		time.Sleep(191 * time.Millisecond)
+		judged("401 ms after the first asks", 1, false, true)
+		time.Sleep(208 * time.Millisecond)
+		judged("399 ms after the second ask", 1, false, true)
+		time.Sleep(2 * time.Millisecond)
+		judged("401 ms after the second ask", 2, true, true)
+	})
+}
+
 // TestCommitmentParkKeepsDeadline: asking a peer again while its promise for the id is open keeps
 // the first deadline, so a silent sole announcer asked every window is still judged.
 func TestCommitmentParkKeepsDeadline(t *testing.T) {

@@ -59,11 +59,12 @@ func WithIWantDiscipline(window time.Duration) Option {
 // WithIHaveCommitmentPark treats an IHAVE as a binding offer under the IWANT discipline. Each ask
 // opens a promise for its (id, peer) pair that falls due promise after the ask. A promise still
 // open at its deadline is a break, and a peer with k breaks is parked: the router ignores its
-// IHAVEs for ttl. A delivery of the id, from any peer, closes every open promise for it. The
-// promise's deadline is apart from the discipline's window, so a short window moves on and asks
-// elsewhere while the slow peer's promise still runs to its deadline. A peer's breaks are never
-// forgotten; with k = 1 each break parks the peer for ttl from then. Parking gates the asks only:
-// pushes, scores and everything else about the peer are untouched.
+// IHAVEs for ttl. A delivery of the id, from any peer, closes every open promise for it, and a
+// disconnect of the peer closes every open promise it has. The promise's deadline is apart from
+// the discipline's window, so a short window moves on and asks elsewhere while the slow peer's
+// promise still runs to its deadline. A peer's breaks are never forgotten; with k = 1 each break
+// parks the peer for ttl from then. Parking gates the asks only: pushes, scores and everything else
+// about the peer are untouched.
 //
 // breaks and parks, when not nil, count the breaks and the parks the node makes (a park of a
 // peer whose earlier park is still on record is not counted again). Requires
@@ -346,7 +347,7 @@ func (gs *GossipSubRouter) iwantWindowOf(mid string) time.Duration {
 }
 
 // promiseDue runs on the event loop at a promise's deadline. A promise already closed (the id was
-// delivered) or made again (a newer ask of the same peer) is not charged; one still open is a
+// delivered, or the peer disconnected) or made again (a newer ask of the same peer) is not charged; one still open is a
 // break, charged to the asked peer. If the ask is still the id's current one, its slot is freed,
 // so the next IHAVE may ask at once.
 func (gs *GossipSubRouter) promiseDue(mid string, from peer.ID, askedAt time.Time) {
@@ -380,6 +381,18 @@ func (gs *GossipSubRouter) notePromiseBreak(mid string, p peer.ID) {
 			gs.parksCtr.Add(1)
 		}
 		gs.parkedUntil[p] = time.Now().Add(gs.parkTTL)
+	}
+}
+
+// forgetPromises drops the open promises of a peer that disconnected, as it can't keep them any more.
+// Their timers find them closed, and an ask after the peer is back opens a promise with a deadline of
+// its own. The peer's breaks and its park stay, so reconnecting doesn't lift a park.
+func (gs *GossipSubRouter) forgetPromises(p peer.ID) {
+	for mid, peers := range gs.iwantPromised {
+		delete(peers, p)
+		if len(peers) == 0 {
+			delete(gs.iwantPromised, mid)
+		}
 	}
 }
 
