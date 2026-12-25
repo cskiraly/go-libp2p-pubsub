@@ -231,13 +231,16 @@ func (gs *GossipSubRouter) chooseOffer(mid string, cands []peer.ID) peer.ID {
 	return p
 }
 
-// windowEnded runs when the window of mid's request to p has ended. It notes whether p failed, and
-// requests mid again if it is still missing.
+// windowEnded is what the timer of mid's request to p runs, once the request's window has ended. It
+// notes whether p failed, and requests mid again if it is still missing. Only these requests count as
+// the timers' retries.
 func (gs *GossipSubRouter) windowEnded(mid string, p peer.ID) {
 	if r := gs.reqRules; r != nil {
 		if req, open := r.sent[mid][p]; open && time.Since(req.at) >= req.window {
 			gs.reqOrder.missed(p, req.topic, req.at, req.window)
 		}
 	}
-	gs.retryOfferedPull(mid)
+	if gs.retryOfferedPull(mid) && gs.offerRetryCtr != nil {
+		gs.offerRetryCtr.Add(1)
+	}
 }

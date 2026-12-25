@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -361,6 +362,41 @@ func TestRequestRulesRetryChecks(t *testing.T) {
 			time.Sleep(210 * time.Millisecond)
 			n.want("retry", n.retried("a"), "m")
 		})
+	})
+}
+
+// TestOfferTableCountsTimerRetries: only the asks that a timer sends count as retries, not a first ask
+// that a parked peer's announcement or the heartbeat's reset of a limit lets out.
+func TestOfferTableCountsTimerRetries(t *testing.T) {
+	synctestTest(t, func(t *testing.T) {
+		n := newRuleNode(t, &RequestRules{ParkedOffers: true, RetryChecks: true}, "a", "b")
+		var retries atomic.Int64
+		n.do(func() {
+			n.gs.offerRetryCtr = &retries
+			n.gs.parkedUntil["a"] = time.Now().Add(30 * time.Second)
+			n.gs.iasked["b"] = n.gs.params.MaxIHaveLength - 1
+		})
+		n.offer("a", "m1")
+		n.want("the first request to a parked peer", n.retried("a"), "m1")
+		asked := n.offer("b", "m2", "m3")
+		if len(asked) != 1 {
+			t.Fatalf("asked b for %q, want one id", asked)
+		}
+		n.do(func() { n.gs.clearIHaveCounters(); n.gs.sweepRequests() })
+		asked = append(asked, n.retried("b")...)
+		slices.Sort(asked)
+		n.want("the first requests to b, one of them after the limit's reset", asked, "m2", "m3")
+		if got := retries.Load(); got != 0 {
+			t.Errorf("%d first requests counted as retries", got)
+		}
+		time.Sleep(210 * time.Millisecond)
+		n.want("a's timer", n.retried("a"), "m1")
+		asked = n.retried("b")
+		slices.Sort(asked)
+		n.want("b's timers", asked, "m2", "m3")
+		if got := retries.Load(); got != 3 {
+			t.Errorf("%d retries counted, want 3", got)
+		}
 	})
 }
 

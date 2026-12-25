@@ -101,7 +101,8 @@ func WithIHaveCommitmentPark(k int, promise, ttl time.Duration, breaks, parks *a
 // older than offerTTL age out at the heartbeat. A relay announces an id once, so a node that
 // forgot the announcements it could not act on would have to wait for a heartbeat's gossip.
 //
-// retries, when not nil, counts the asks the timers send. Requires WithIWantDiscipline first.
+// retries, when not nil, counts the asks the timers send. An ask that goes out for another reason, at
+// an announcement or at the heartbeat, is not counted. Requires WithIWantDiscipline first.
 func WithOfferTable(retries *atomic.Int64) Option {
 	return func(ps *PubSub) error {
 		gs, ok := ps.rt.(*GossipSubRouter)
@@ -536,29 +537,28 @@ func (gs *GossipSubRouter) sweepOffers() {
 	}
 }
 
-// retryOfferedPull runs on the event loop one window (and offerRetryLag) after an ask was let out.
-// If the id is still missing and no ask for it is in flight, it asks one of the id's announcers
-// (pickOffer). The ask goes out on its own.
-func (gs *GossipSubRouter) retryOfferedPull(mid string) {
+// retryOfferedPull asks one of mid's announcers (pickOffer) if the id is still missing and no ask for
+// it is in flight, and reports whether it did. The ask goes out on its own. It runs on the event loop
+// one window (and offerRetryLag) after an ask was let out, and under WithRequestRules also when a
+// parked peer announces the id and at the heartbeat after a limit stopped an ask.
+func (gs *GossipSubRouter) retryOfferedPull(mid string) (asked bool) {
 	if gs.offerTable == nil {
-		return
+		return false
 	}
 	if gs.p.seenMessage(mid) {
 		gs.clearOffers(mid)
-		return
+		return false
 	}
 	if at, ok := gs.iwantAsked[mid]; ok && time.Since(at) < gs.iwantWindowOf(mid) {
-		return // an ask is in flight; its own retry timer will fire
+		return false // an ask is in flight; its own retry timer will fire
 	}
 	pick, ok := gs.pickOffer(mid)
 	if !ok {
-		return
-	}
-	if gs.offerRetryCtr != nil {
-		gs.offerRetryCtr.Add(1)
+		return false
 	}
 	gs.gossipTracer.AddPromise(pick, []string{mid})
 	gs.sendRPC(pick, rpcWithControl(nil, nil, []*pb.ControlIWant{{MessageIDs: []string{mid}}}, nil, nil, nil), false)
+	return true
 }
 
 // pickOffer chooses which announcer of mid to ask next, and records the ask: the first not yet
