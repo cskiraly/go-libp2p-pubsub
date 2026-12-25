@@ -668,10 +668,15 @@ type GossipSubRouter struct {
 	parksCtr       *atomic.Int64                    // optional, the application's: parks
 	offerTable     map[string]map[peer.ID]time.Time // WithOfferTable: an unseen id's announcers, by the time of their last IHAVE
 	offerTried     map[string]map[peer.ID]time.Time // the announcers asked per id, by the time of the ask
+	offerTopic     map[string]string                // the topic each id in the table was announced in
 	offerByPeer    map[peer.ID]int                  // ids recorded per peer, for the per-peer bound
 	offerPeerBound int                              // WithOfferPeerBound: the per-peer bound when above 0
+	offerNoIDBound bool                             // WithoutOfferIDBound: any number of announcers per id
 	offerRetryCtr  *atomic.Int64                    // optional, the application's: the retry timers' asks
 	offerOutcome   func(mid string, o OfferOutcome) // WithOfferOutcomes: what became of each new (id, announcer) pair
+
+	reqRules      *requestRules            // WithRequestRules (requestrules.go)
+	iwantMeasured map[string]time.Duration // its measured windows, by id; nil while the window is fixed
 
 	paced *pacedGossip // WithPacedGossip: the heartbeat's IHAVEs leave one per tick (pacedgossip.go)
 
@@ -849,6 +854,7 @@ func (gs *GossipSubRouter) OnClosedOutboundStream(p peer.ID) {
 	delete(gs.control, p)
 	delete(gs.outbound, p)
 	delete(gs.unwanted, p)
+	gs.requestPeerGone(p)
 	if gs.hooks != nil {
 		gs.hooks.PeerDown(p)
 	}
@@ -917,8 +923,11 @@ func (gs *GossipSubRouter) Preprocess(from peer.ID, msgs []*Message) {
 	tmids := make(map[string][]string)
 	for _, msg := range msgs {
 		if gs.iwantAsked != nil {
-			// The delivery closes the id's promises and clears it from the offer table.
-			gs.iwantDelivered(gs.p.idGen.ID(msg))
+			// The delivery answers a request for the id, closes the id's promises and clears it
+			// from the offer table.
+			mid := gs.p.idGen.ID(msg)
+			gs.noteResponse(mid, from, len(msg.GetData()))
+			gs.iwantDelivered(mid)
 		}
 		if len(msg.GetData()) < gs.params.IDontWantMessageThreshold {
 			continue
@@ -1009,8 +1018,8 @@ func (gs *GossipSubRouter) handleIHave(p peer.ID, ctl *pb.ControlMessage) []*pb.
 	}
 
 	// A parked peer's IHAVEs are ignored until its park ends (WithIHaveCommitmentPark), and don't
-	// count toward its limit.
-	if gs.peerParked(p) {
+	// count toward its limit. WithRequestRules' ParkedOffers records them instead.
+	if !gs.keepsParkedOffers() && gs.peerParked(p) {
 		return nil
 	}
 
@@ -1763,6 +1772,9 @@ func (gs *GossipSubRouter) heartbeat() {
 
 	// forget the asks whose window passed, and the offers that aged out
 	gs.clearIWantAsked()
+
+	// ask again for the ids that a limit stopped, now that the limits are reset
+	gs.sweepRequests()
 
 	if gs.hooks != nil {
 		gs.hooks.Heartbeat()

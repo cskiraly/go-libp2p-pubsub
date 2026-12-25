@@ -1628,6 +1628,9 @@ func (p *PubSub) shouldPush(msg *Message) bool {
 	id := p.idGen.ID(msg)
 	if p.seenMessage(id) {
 		p.tracer.DuplicateMessage(msg)
+		if gs, ok := p.rt.(*GossipSubRouter); ok {
+			gs.noteResponse(id, msg.ReceivedFrom, len(msg.GetData())) // a late answer is one too
+		}
 		return false
 	}
 
