@@ -36,11 +36,16 @@ import (
 // mesh peer that ignores the announcement doesn't learn that this node has the message.
 // WithAnnounceLimit counts the IHAVEs sent to each peer, and pushes the message where the peer might
 // ignore one more.
+//
+// WithPushChoice lets the receivers choose: a peer that asked for pushes gets them, and the others only
+// announcements. A node with a fast link can so have its messages a round trip sooner, at the price of
+// more copies, and nobody has to know anybody's bandwidth.
 
 // pushPull holds WithPushPull's settings.
 type pushPull struct {
-	match func(topic string) bool
-	r     int
+	match  func(topic string) bool
+	r      int
+	choice *PushChoice // WithPushChoice
 }
 
 // WithPushPull forwards the messages of the topics that match accepts by push and pull: to r mesh peers
@@ -62,6 +67,56 @@ func WithPushPull(match func(topic string) bool, r int) Option {
 		gs.pushPull = &pushPull{match: match, r: r}
 		return nil
 	}
+}
+
+// PushChoice is what a router does with its mesh peers' wishes for pushes (WithPushChoice).
+type PushChoice struct {
+	// Wants reports whether p asked for pushes. The router asks it for every message that it relays, so
+	// a peer may change its mind. It runs in the event loop.
+	Wants func(p peer.ID) bool
+	// All pushes a message to every mesh peer that asked for pushes and lacks it, whatever WithPushPull's
+	// r. Without it these peers share the r pushes.
+	All bool
+	// Others lets the peers that didn't ask share in the r pushes, over the whole mesh as without the
+	// option. Without it they get announcements only.
+	Others bool
+}
+
+// WithPushChoice makes push-pull follow the peers' wishes for pushes. How they reach the router is the
+// caller's matter: nothing here is sent. The announcement limit still pushes to a peer that might ignore
+// one more IHAVE, and the publisher still pushes to its whole mesh. Requires WithPushPull first.
+func WithPushChoice(c PushChoice) Option {
+	return func(ps *PubSub) error {
+		gs, ok := ps.rt.(*GossipSubRouter)
+		if !ok || gs.pushPull == nil {
+			return fmt.Errorf("a choice of who gets pushes requires WithPushPull first")
+		}
+		if c.Wants == nil {
+			return fmt.Errorf("a choice of who gets pushes needs a function that knows the peers' wishes")
+		}
+		gs.pushPull.choice = &c
+		return nil
+	}
+}
+
+// split parts cands, ranked, into the peers that get a push and those that get an announcement. budget
+// is what is left of the r pushes.
+func (pp *pushPull) split(cands []peer.ID, budget int) (push, announce []peer.ID) {
+	c := pp.choice
+	if c == nil {
+		n := min(budget, len(cands))
+		return cands[:n], cands[n:]
+	}
+	for i, p := range cands {
+		wants := c.Wants(p)
+		switch {
+		case wants && c.All, c.Others && i < budget, wants && !c.Others && len(push) < budget:
+			push = append(push, p)
+		default:
+			announce = append(announce, p)
+		}
+	}
+	return push, announce
 }
 
 // pushOrAnnounce splits a relayed message's mesh peers in tosend into those that get it now, which stay
@@ -89,7 +144,7 @@ func (gs *GossipSubRouter) pushOrAnnounce(msg *Message, mid string, mesh, tosend
 			rank[p] = pushRank(gs.p.host.ID(), mid, p)
 		}
 	}
-	if budget >= len(cands) {
+	if budget >= len(cands) && gs.pushPull.choice == nil {
 		return nil
 	}
 	sort.Slice(cands, func(i, j int) bool {
@@ -98,7 +153,8 @@ func (gs *GossipSubRouter) pushOrAnnounce(msg *Message, mid string, mesh, tosend
 		}
 		return cands[i] > cands[j]
 	})
-	for _, p := range cands[budget:] {
+	_, rest := gs.pushPull.split(cands, budget)
+	for _, p := range rest {
 		if gs.announceLimited(p) {
 			gs.announceLimit.pushed.Add(1)
 			continue // the peer might ignore the IHAVE: it gets the message

@@ -82,6 +82,78 @@ func TestPushPullSplit(t *testing.T) {
 	}
 }
 
+// TestPushChoice checks who gets a push when the peers choose: b, d and f asked for pushes.
+func TestPushChoice(t *testing.T) {
+	peers := []peer.ID{"a", "b", "c", "d", "e", "f"}
+	wants := func(p peer.ID) bool { return p == "b" || p == "d" || p == "f" }
+	for name, c := range map[string]struct {
+		all, others, own bool
+		r                int
+		holders          []peer.ID
+		wanting, rest    int // the pushes to peers that asked for them, and to the others
+		upTo             bool
+	}{
+		"all that ask, the others none":        {all: true, r: 2, wanting: 3},
+		"all that ask, one of them has it":     {all: true, r: 2, holders: []peer.ID{"b"}, wanting: 2},
+		"all that ask, others have it":         {all: true, r: 2, holders: []peer.ID{"a", "c"}, wanting: 3},
+		"two of those that ask":                {r: 2, wanting: 2},
+		"two less one that has it":             {r: 2, holders: []peer.ID{"a"}, wanting: 1},
+		"more pushes than peers that ask":      {r: 5, wanting: 3},
+		"all that ask, on top of two pushes":   {all: true, others: true, r: 2, wanting: 3, rest: 2, upTo: true},
+		"all that ask, and no other push left": {all: true, others: true, r: 2, holders: []peer.ID{"a", "c"}, wanting: 3},
+		"the publisher":                        {own: true, r: 2, wanting: 3, rest: 3},
+	} {
+		t.Run(name, func(t *testing.T) {
+			synctestTest(t, func(t *testing.T) {
+				opts := []Option{WithPushPull(anyTopic, c.r), WithPushChoice(PushChoice{Wants: wants, All: c.all, Others: c.others})}
+				ownGossipNode(t, opts, peers, func(_ *PubSub, gs *GossipSubRouter, q map[peer.ID]*rpcQueue) {
+					defer meshOf(gs, "t", peers)()
+					m := relayed(gs, "t", "message")
+					if c.own {
+						m = ownMessage(gs, "t", "message")
+					}
+					mid := gs.p.idGen.ID(m)
+					holds := make(map[peer.ID]bool)
+					for _, p := range c.holders {
+						holds[p] = true
+						gs.handleIDontWant(p, &pb.ControlMessage{Idontwant: []*pb.ControlIDontWant{{MessageIDs: []string{mid}}}})
+					}
+					// The peers that push-pull alone would push to, by their rank.
+					first := make(map[peer.ID]bool)
+					for range max(0, c.r-len(c.holders)) {
+						var best peer.ID
+						for _, p := range peers {
+							if !holds[p] && !first[p] && (best == "" || pushRank(gs.p.host.ID(), mid, p) > pushRank(gs.p.host.ID(), mid, best)) {
+								best = p
+							}
+						}
+						first[best] = true
+					}
+					gs.Publish(m)
+					wanting, rest := 0, 0
+					for _, p := range peers {
+						n, h := drain(t, q[p])
+						if want := map[bool]int{false: 1}[holds[p]]; n+h != want {
+							t.Errorf("peer %s (holds the message: %v): %d messages and %d IHAVEs", p, holds[p], n, h)
+						}
+						if wants(p) {
+							wanting += n
+						} else {
+							rest += n
+						}
+						if c.others && !wants(p) && (n == 1) != first[p] {
+							t.Errorf("peer %s: %d messages, and among push-pull's own pushes: %v", p, n, first[p])
+						}
+					}
+					if wanting != c.wanting || rest > c.rest || !c.upTo && rest != c.rest {
+						t.Errorf("%d pushes to the peers that ask and %d to the others, want %d and %d (at most: %v)", wanting, rest, c.wanting, c.rest, c.upTo)
+					}
+				})
+			})
+		})
+	}
+}
+
 // TestPushPullScope checks that a relay pushes to the mesh peers that speak gossipsub v1.1 on top of its
 // budget, and that a router outside the topic's mesh pushes to all its fanout peers.
 func TestPushPullScope(t *testing.T) {
@@ -260,6 +332,9 @@ func TestPushPullOptions(t *testing.T) {
 		if _, ok := ps.AnnounceLimitPushes(); ok {
 			t.Error("counters without the option")
 		}
+		if err := WithPushChoice(PushChoice{Wants: func(peer.ID) bool { return true }})(ps); err == nil {
+			t.Error("a choice of who gets pushes accepted without push-pull")
+		}
 		if err := WithPushPull(nil, 2)(ps); err == nil {
 			t.Error("accepted without a topic function")
 		}
@@ -268,6 +343,9 @@ func TestPushPullOptions(t *testing.T) {
 		}
 		if err := WithPushPull(anyTopic, 2)(ps); err != nil {
 			t.Fatal(err)
+		}
+		if err := WithPushChoice(PushChoice{All: true})(ps); err == nil {
+			t.Error("a choice of who gets pushes accepted without the peers' wishes")
 		}
 		if err := WithAnnounceLimit(0)(ps); err == nil {
 			t.Error("accepted an announcement limit of 0")
