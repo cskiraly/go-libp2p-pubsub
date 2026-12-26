@@ -693,6 +693,7 @@ type GossipSubRouter struct {
 	pushWithheld       func(peer.ID) bool // WithPushWithheld: the peers this node pushes nothing to
 	pushesWithheldCtr  *atomic.Int64      // optional, the application's: pushes held back
 	withholdAnswers    bool               // WithIWantWithholding: answer no IWANT
+	withholdSome       *withheldShare     // WithIWantWithholdingShare: leave some requests unanswered
 	answersWithheldCtr *atomic.Int64      // optional, the application's: ids asked for and not answered
 }
 
@@ -941,7 +942,7 @@ func (gs *GossipSubRouter) Preprocess(from peer.ID, msgs []*Message) {
 			// from the offer table.
 			mid := gs.p.idGen.ID(msg)
 			gs.noteResponse(mid, from, len(msg.GetData()))
-			gs.reqOrder.arrived(mid, msg.GetTopic())
+			gs.reqOrder.arrived(mid, msg.GetTopic(), len(msg.GetData()))
 			gs.iwantDelivered(mid)
 		}
 		if len(msg.GetData()) < gs.params.IDontWantMessageThreshold {
@@ -1141,6 +1142,10 @@ func (gs *GossipSubRouter) handleIWant(p peer.ID, ctl *pb.ControlMessage) []*pb.
 
 			if count > gs.params.GossipRetransmission {
 				gs.logger.Debug("IWANT: Peer has asked for message too many times; ignoring request", "peer", p, "messageID", mid)
+				continue
+			}
+
+			if gs.withholdSome.withholds(p, mid, count) {
 				continue
 			}
 

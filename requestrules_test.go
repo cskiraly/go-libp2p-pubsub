@@ -147,7 +147,7 @@ func windowRules() *RequestRules {
 
 func TestRequestRulesMeasuredWindow(t *testing.T) {
 	window := func(n *ruleNode, p peer.ID) (w time.Duration, own bool) {
-		n.do(func() { w, own = n.gs.windowFor(p) })
+		n.do(func() { w, own = n.gs.windowFor(p, ruleTopic) })
 		return w, own
 	}
 	t.Run("estimates", func(t *testing.T) {

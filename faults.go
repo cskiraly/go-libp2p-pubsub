@@ -2,6 +2,7 @@ package pubsub
 
 import (
 	"fmt"
+	"hash/fnv"
 	"sync/atomic"
 
 	"github.com/libp2p/go-libp2p/core/peer"
@@ -46,6 +47,57 @@ func WithIWantWithholding(withheld *atomic.Int64) Option {
 		gs.withholdAnswers, gs.answersWithheldCtr = true, withheld
 		return nil
 	}
+}
+
+// WithIWantWithholdingShare makes this node leave a share of the requests unanswered, each drawn by a
+// hash of seed, the peer that asks, the message id and how often that peer has asked for it. So the
+// peer that announces delivers now and then, and the same requests fail in every run of a seed. The
+// counters, when not nil, count the ids this node was asked for and could have sent, and those of them
+// that it did not.
+func WithIWantWithholdingShare(share float64, seed uint64, asked, withheld *atomic.Int64) Option {
+	return func(ps *PubSub) error {
+		gs, ok := ps.rt.(*GossipSubRouter)
+		if !ok {
+			return fmt.Errorf("iwant withholding requires a gossipsub router")
+		}
+		if share <= 0 || share >= 1 {
+			return fmt.Errorf("iwant withholding: the share %v is not in (0, 1)", share)
+		}
+		gs.withholdSome = &withheldShare{share: share, seed: seed, asked: asked, withheld: withheld}
+		return nil
+	}
+}
+
+// withheldShare is WithIWantWithholdingShare's state.
+type withheldShare struct {
+	share           float64
+	seed            uint64
+	asked, withheld *atomic.Int64
+}
+
+// withholds reports whether the answer to p's request for mid, its nth, is left out, and counts it. A
+// nil withheldShare withholds nothing.
+func (s *withheldShare) withholds(p peer.ID, mid string, nth int) bool {
+	if s == nil {
+		return false
+	}
+	h := fnv.New64a()
+	fmt.Fprintf(h, "%d|%d|%s|%s", s.seed, nth, string(p), mid)
+	x := h.Sum64()
+	// FNV's bits are not even over keys this alike, so they are mixed once more (MurmurHash3's finalizer).
+	x ^= x >> 33
+	x *= 0xff51afd7ed558ccd
+	x ^= x >> 33
+	x *= 0xc4ceb9fe1a85ec53
+	x ^= x >> 33
+	out := float64(x>>11)/(1<<53) < s.share
+	if s.asked != nil {
+		s.asked.Add(1)
+	}
+	if out && s.withheld != nil {
+		s.withheld.Add(1)
+	}
+	return out
 }
 
 // withholdsPush reports whether a push to p is held back, and counts it.

@@ -18,7 +18,8 @@ import (
 //
 //   - Quantile measures the clocks: the window before an id is asked for again is an estimate of
 //     the asked peer's response time, and the peer's deadline is twice that window. Both are fixed
-//     when the request is made.
+//     when the request is made. ByTopic measures over all peers, but for each topic apart, so that
+//     the answers with small messages don't set the window of a large one.
 //   - ParkedOffers keeps a parked peer's announcements, and asks the peer when no other peer offers
 //     the id.
 //   - RetryChecks looks at the peer before a retry: it has to be connected, at or above the gossip
@@ -34,9 +35,12 @@ type RequestRules struct {
 	// the measured window.
 	Quantile       float64
 	Floor, Ceiling time.Duration
-	ParkedOffers   bool
-	RetryChecks    bool
-	ReplaceFailed  bool
+	// ByTopic keeps one estimate for each topic, over all peers, in place of one for each peer. It
+	// starts at the discipline's fixed window.
+	ByTopic       bool
+	ParkedOffers  bool
+	RetryChecks   bool
+	ReplaceFailed bool
 }
 
 // requestMinSamples is how many responses a peer needs before its own estimate replaces the one
@@ -89,8 +93,9 @@ type sentRequest struct {
 
 type requestRules struct {
 	RequestRules
-	all   responseQuantile
-	peers map[peer.ID]*responseQuantile
+	all     responseQuantile
+	peers   map[peer.ID]*responseQuantile
+	byTopic map[string]*responseQuantile // with ByTopic, in place of all and peers
 	// sent outlives the id's delivery, so that an answer that comes after another peer's counts too.
 	sent map[string]map[peer.ID]sentRequest
 	// waiting holds the ids whose request a limit stopped, until the next heartbeat.
@@ -157,10 +162,13 @@ func WithRequestRules(rules RequestRules) Option {
 				return fmt.Errorf("request rules: the window needs 0 < floor <= ceiling, got %v and %v", rules.Floor, rules.Ceiling)
 			}
 			gs.iwantMeasured = make(map[string]time.Duration)
+		} else if rules.ByTopic {
+			return fmt.Errorf("request rules: a window for each topic needs a quantile")
 		}
 		gs.reqRules = &requestRules{
 			RequestRules: rules,
 			peers:        make(map[peer.ID]*responseQuantile),
+			byTopic:      make(map[string]*responseQuantile),
 			sent:         make(map[string]map[peer.ID]sentRequest),
 			waiting:      make(map[string]struct{}),
 			topics:       make(map[string]*RequestWindowStat),
@@ -230,10 +238,16 @@ func (r *requestRules) countWindow(topic string, bin int, own, again bool) {
 
 // windowFor returns how long to wait for p's answer: p's own estimate once p has sent enough
 // answers, else the estimate over all peers, else the discipline's fixed window, all within the
-// floor and the ceiling.
-func (gs *GossipSubRouter) windowFor(p peer.ID) (w time.Duration, own bool) {
+// floor and the ceiling. With ByTopic it is the topic's estimate, else the fixed window.
+func (gs *GossipSubRouter) windowFor(p peer.ID, topic string) (w time.Duration, own bool) {
 	r := gs.reqRules
 	w = gs.iwantWindow
+	if r.ByTopic {
+		if q := r.byTopic[topic]; q != nil {
+			w = q.est
+		}
+		return min(max(w, r.Floor), r.Ceiling), false
+	}
 	if r.all.n > 0 {
 		w = r.all.est
 	}
@@ -252,13 +266,13 @@ func (gs *GossipSubRouter) noteRequest(mid string, p peer.ID) {
 	}
 	own := false
 	if r.Quantile > 0 {
-		gs.iwantMeasured[mid], own = gs.windowFor(p)
+		gs.iwantMeasured[mid], own = gs.windowFor(p, gs.offerTopic[mid])
 		if own {
 			r.own.Add(1)
 		}
 	}
 	w, topic, again := gs.iwantWindowOf(mid), gs.offerTopic[mid], len(gs.offerTried[mid]) > 0
-	gs.reqOrder.asked(p, topic, again)
+	gs.reqOrder.asked(mid, p, topic, w, again)
 	bin, _ := slices.BinarySearch(RequestWindowBounds[:], w)
 	r.windows[bin].Add(1)
 	r.countWindow(topic, bin, own, again)
@@ -295,7 +309,7 @@ func (gs *GossipSubRouter) noteResponse(mid string, p peer.ID, size int) {
 		delete(r.sent, mid)
 	}
 	took := time.Since(req.at)
-	gs.reqOrder.answered(p, req.topic, size, req.at, took)
+	gs.reqOrder.answered(mid, p, req.topic, size, req.at, took)
 	r.responses.Add(1)
 	class, _ := slices.BinarySearch(AnswerSizeBounds[:], size)
 	bin, _ := slices.BinarySearch(AnswerTimeBounds[:], took)
@@ -304,6 +318,15 @@ func (gs *GossipSubRouter) noteResponse(mid string, p peer.ID, size int) {
 		r.late.Add(1)
 	}
 	if r.Quantile == 0 {
+		return
+	}
+	if r.ByTopic {
+		q := r.byTopic[req.topic]
+		if q == nil {
+			q = &responseQuantile{est: gs.iwantWindow}
+			r.byTopic[req.topic] = q
+		}
+		q.observe(took, r.Quantile)
 		return
 	}
 	if r.peers[p] == nil {
