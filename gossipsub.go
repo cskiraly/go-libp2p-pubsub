@@ -7,6 +7,7 @@ import (
 	"io"
 	"iter"
 	"log/slog"
+	"maps"
 	"math/rand"
 	"slices"
 	"sort"
@@ -248,6 +249,25 @@ type GossipSubParams struct {
 
 	// IDONTWANT is cleared when it's older than the TTL.
 	IDontWantMessageTTL int
+
+	// IWantWindow is the time that a peer gets to deliver a message requested through IWANT before
+	// the router requests the message from another peer. With a window, the router stores the
+	// announcements of the messages it needs, and requests each message from one announcer at a time.
+	// It should cover a round trip, the wait in the peer's send queue and the transmission of the
+	// message. The ID of a message has to identify its content: when validation rejects a copy, the
+	// router requests no other one. If the window is zero, the router requests a message from every
+	// peer that announces it.
+	IWantWindow time.Duration
+
+	// OfferTTL is the longest time that the router stores an announcement. The router drops it
+	// earlier if the peer has probably dropped the message from its cache by then, which is
+	// HistoryLength heartbeats after the announcement. Used only with an IWantWindow.
+	OfferTTL time.Duration
+
+	// MaxOffersPerPeer is the maximum number of announcements that the router stores for each peer.
+	// It ignores the peer's further ones. It should be a few times the number of messages expected
+	// within OfferTTL. Used only with an IWantWindow.
+	MaxOffersPerPeer int
 }
 
 func (params *GossipSubParams) validate() error {
@@ -257,6 +277,10 @@ func (params *GossipSubParams) validate() error {
 
 	if !(params.Dscore <= params.Dhi) {
 		return fmt.Errorf("param Dscore=%d must be lower than or equal to  Dhi=%d", params.Dscore, params.Dhi)
+	}
+
+	if params.IWantWindow > 0 && (params.OfferTTL <= 0 || params.MaxOffersPerPeer <= 0) {
+		return fmt.Errorf("params OfferTTL=%s and MaxOffersPerPeer=%d must be positive with IWantWindow=%s", params.OfferTTL, params.MaxOffersPerPeer, params.IWantWindow)
 	}
 
 	// Bootstrappers set D=D_lo=D_hi=D_out=0
@@ -643,6 +667,7 @@ type GossipSubRouter struct {
 	tracer       *pubsubTracer
 	score        *peerScore
 	gossipTracer *gossipTracer
+	requests     *requestTracker // nil without an IWantWindow
 	tagTracer    *tagTracer
 	gate         *peerGater
 
@@ -695,6 +720,12 @@ func (gs *GossipSubRouter) Protocols() []protocol.ID {
 func (gs *GossipSubRouter) Attach(p *PubSub) {
 	gs.p = p
 	gs.logger = p.logger
+
+	if gs.params.IWantWindow > 0 {
+		gs.requests = newRequestTracker(gs)
+		_ = WithRawTracer(gs.requests)(p) // never fails
+	}
+
 	gs.tracer = p.tracer
 
 	// start the scoring
@@ -1008,10 +1039,16 @@ func (gs *GossipSubRouter) handleIHave(p peer.ID, ctl *pb.ControlMessage) []*pb.
 				continue
 			}
 			iwant[mid] = struct{}{}
+			gs.requests.addOffer(p, topic, mid)
 		}
 	}
 
 	if len(iwant) == 0 {
+		return nil
+	}
+
+	if gs.requests != nil {
+		gs.requestMessages(slices.Collect(maps.Keys(iwant)))
 		return nil
 	}
 
@@ -1706,6 +1743,16 @@ func (gs *GossipSubRouter) doSendRPC(rpc *RPC, p peer.ID, q *rpcQueue, urgent bo
 	gs.tracer.SendRPC(rpc, p)
 }
 
+// runAfter runs f on the event loop after d.
+func (gs *GossipSubRouter) runAfter(d time.Duration, f func()) {
+	time.AfterFunc(d, func() {
+		select {
+		case gs.p.eval <- f:
+		case <-gs.p.ctx.Done():
+		}
+	})
+}
+
 func (gs *GossipSubRouter) heartbeatTimer() {
 	select {
 	case <-time.After(gs.params.HeartbeatInitialDelay):
@@ -1763,6 +1810,9 @@ func (gs *GossipSubRouter) heartbeat() {
 
 	// apply IWANT request penalties
 	gs.applyIwantPenalties()
+
+	// request the messages that a limit held back
+	gs.requestMessages(gs.requests.expireOffers())
 
 	// ensure direct peers are connected
 	gs.directConnect()
