@@ -406,6 +406,23 @@ func DefaultGossipSubParams() GossipSubParams {
 	}
 }
 
+// GossipSubPlusParams returns the default parameters with the rules of Gossipsub-Plus switched on.
+//
+// The message IDs have to identify the content. Those of DefaultMsgIdFn don't, so use WithMessageIdFn.
+//
+// IWantWindow has to cover the time that a peer needs to answer: the round trip, the wait in the peer's
+// send queue and the transmission of the message. The value here suits large messages on busy links. A
+// network with small messages can use a shorter one, such as 200 ms.
+func GossipSubPlusParams() GossipSubParams {
+	params := DefaultGossipSubParams()
+	params.IWantWindow = 800 * time.Millisecond
+	params.OfferTTL = 30 * time.Second
+	params.MaxOffersPerPeer = 1024
+	params.GossipSteps = 16
+	params.OwnGossipWait = 10
+	return params
+}
+
 // WithPeerScore is a gossipsub router option that enables peer scoring.
 func WithPeerScore(params *PeerScoreParams, thresholds *PeerScoreThresholds) Option {
 	return func(ps *PubSub) error {
