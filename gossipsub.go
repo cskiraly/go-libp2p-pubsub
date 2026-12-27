@@ -1553,16 +1553,15 @@ func (gs *GossipSubRouter) rpcs(msg *Message) iter.Seq2[peer.ID, *RPC] {
 			}
 		}
 
+		delete(tosend, from)
+		delete(tosend, peer.ID(msg.GetFrom()))
+		if gs.iSupportSendingPartial(topic) {
+			// Skip sending full messages to the peers that requested partial messages
+			maps.DeleteFunc(tosend, func(pid peer.ID, _ struct{}) bool { return gs.peerRequestsPartial(pid, topic) })
+		}
+
 		out := rpcWithMessages(msg.Message)
 		for pid := range tosend {
-			if pid == from || pid == peer.ID(msg.GetFrom()) {
-				continue
-			}
-			if gs.iSupportSendingPartial(topic) && gs.peerRequestsPartial(pid, topic) {
-				// The peer requested partial messages. We'll skip sending them full messages
-				continue
-			}
-
 			if own {
 				gs.ownMessages.push(msg, pid, out)
 			}
