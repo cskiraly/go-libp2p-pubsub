@@ -278,6 +278,18 @@ type GossipSubParams struct {
 	// published itself out of its gossip. It does so as long as it is still pushing the message, and no
 	// peer has shown that it has the message. If it is zero, the first heartbeat gossips about it.
 	OwnGossipWait int
+
+	// PushPull tells which messages of other nodes the router forwards by push-pull, from their topic
+	// and the size of their data. The router pushes such a message to a few of its mesh peers and
+	// announces it to the others at once with an IHAVE. It still pushes the messages below the
+	// IDontWantMessageThreshold to its whole mesh, because it can't learn which peers have them. A
+	// network should switch push-pull on for all its nodes together. It needs an IWantWindow. If
+	// PushPull is nil, the router pushes all messages to its whole mesh.
+	PushPull func(topic string, size int) bool
+
+	// PushPullPeers is the number of mesh peers to which the router pushes a message with PushPull. It
+	// pushes to one less for each mesh peer that has sent an IDONTWANT for the message.
+	PushPullPeers int
 }
 
 func (params *GossipSubParams) validate() error {
@@ -296,6 +308,10 @@ func (params *GossipSubParams) validate() error {
 	if params.GossipSteps > 1 && params.HistoryGossip >= params.HistoryLength {
 		// the last steps would gossip about messages that have left the cache
 		return fmt.Errorf("param HistoryGossip=%d must be less than HistoryLength=%d with GossipSteps=%d", params.HistoryGossip, params.HistoryLength, params.GossipSteps)
+	}
+
+	if params.PushPull != nil && (params.IWantWindow <= 0 || params.PushPullPeers <= 0) {
+		return fmt.Errorf("params IWantWindow=%s and PushPullPeers=%d must be positive with PushPull", params.IWantWindow, params.PushPullPeers)
 	}
 
 	// Bootstrappers set D=D_lo=D_hi=D_out=0
@@ -1560,8 +1576,16 @@ func (gs *GossipSubRouter) rpcs(msg *Message) iter.Seq2[peer.ID, *RPC] {
 			maps.DeleteFunc(tosend, func(pid peer.ID, _ struct{}) bool { return gs.peerRequestsPartial(pid, topic) })
 		}
 
-		out := rpcWithMessages(msg.Message)
+		push := rpcWithMessages(msg.Message)
+		announce := gs.announceInstead(msg, tosend)
 		for pid := range tosend {
+			out := push
+			if slices.Contains(announce, pid) {
+				// Each peer needs its own RPC, because dropping one changes its control message.
+				ihave := &pb.ControlIHave{TopicID: &topic, MessageIDs: []string{gs.p.idGen.ID(msg)}}
+				out = rpcWithControl(nil, []*pb.ControlIHave{ihave}, nil, nil, nil, nil)
+			}
+
 			if own {
 				gs.ownMessages.push(msg, pid, out)
 			}
