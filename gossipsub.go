@@ -227,7 +227,7 @@ type GossipSubParams struct {
 	// with the defaults this is 1666 messages/s.
 	MaxIHaveLength int
 
-	// MaxIHaveMessages is the maximum number of IHAVE messages to accept from a peer within a heartbeat.
+	// MaxIHaveMessages is the maximum number of RPCs with an IHAVE to accept from a peer within a heartbeat.
 	MaxIHaveMessages int
 
 	// MaxIDontWantLength is the maximum number of messages to include in an IDONTWANT message. Also controls
@@ -1046,7 +1046,10 @@ func (gs *GossipSubRouter) handleIHave(p peer.ID, ctl *pb.ControlMessage) []*pb.
 		return nil
 	}
 
-	// IHAVE flood protection
+	// IHAVE flood protection, which counts only the RPCs with an IHAVE
+	if len(ctl.GetIhave()) == 0 {
+		return nil
+	}
 	gs.peerhave[p]++
 	if gs.peerhave[p] > gs.params.MaxIHaveMessages {
 		gs.logger.Debug("IHAVE: peer has advertised too many times within this heartbeat interval; ignoring", "peer", p, "count", gs.peerhave[p])
