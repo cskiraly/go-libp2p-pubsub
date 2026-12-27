@@ -439,6 +439,22 @@ func GossipSubPlusParams() GossipSubParams {
 	return params
 }
 
+// GossipSubPushPullParams returns the parameters of Gossipsub-Plus with push-pull switched on for the
+// messages that use accepts, by their topic and the size of their data. Unlike Gossipsub-Plus, push-pull
+// needs coordination in the network:
+//
+//   - All nodes should switch it on for the same messages, and use the same MaxIHaveMessages and
+//     IDontWantMessageThreshold. If the messages come in bursts, MaxIHaveMessages should be higher than
+//     the default.
+//   - A mesh peer delivers fewer messages than without push-pull. If the peer score has a penalty for too
+//     few deliveries (MeshMessageDeliveriesWeight), its threshold may have to be lower.
+func GossipSubPushPullParams(use func(topic string, size int) bool) GossipSubParams {
+	params := GossipSubPlusParams()
+	params.PushPull = use
+	params.PushPullPeers = 2
+	return params
+}
+
 // WithPeerScore is a gossipsub router option that enables peer scoring.
 func WithPeerScore(params *PeerScoreParams, thresholds *PeerScoreThresholds) Option {
 	return func(ps *PubSub) error {

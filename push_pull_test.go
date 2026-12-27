@@ -15,9 +15,7 @@ import (
 // newPushPullNode returns a router that uses push-pull for messages of at least 5 bytes, and seven fake
 // peers that are all in its mesh.
 func newPushPullNode(ctx context.Context, t *testing.T) (*PubSub, []*fakePeer) {
-	params := GossipSubPlusParams()
-	params.PushPull = func(topic string, size int) bool { return topic == "test" && size >= 5 }
-	params.PushPullPeers = 2
+	params := GossipSubPushPullParams(func(topic string, size int) bool { return topic == "test" && size >= 5 })
 	params.IDontWantMessageThreshold = 5
 	params.MaxIHaveMessages = 100
 	ps, peers := newNodeWithFakePeers(ctx, t, 7, WithGossipSubParams(params))
@@ -202,9 +200,7 @@ func TestPushPullChoosesPeersAtRandom(t *testing.T) {
 }
 
 func TestPushPullNeedsRequestWindow(t *testing.T) {
-	params := GossipSubPlusParams()
-	params.PushPull = func(string, int) bool { return true }
-	params.PushPullPeers = 2
+	params := GossipSubPushPullParams(func(string, int) bool { return true })
 	if err := params.validate(); err != nil {
 		t.Error(err)
 	}

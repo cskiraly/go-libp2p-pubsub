@@ -70,3 +70,15 @@ func TestPlusDeliversToAll(t *testing.T) {
 		t.Logf("a node got %.2f copies of a message", copiesPerNode(t, GossipSubPlusParams()))
 	})
 }
+
+func TestPushPullSavesCopies(t *testing.T) {
+	var plus, pushPull float64
+	synctestTest(t, func(t *testing.T) { plus = copiesPerNode(t, GossipSubPlusParams()) })
+	synctestTest(t, func(t *testing.T) {
+		pushPull = copiesPerNode(t, GossipSubPushPullParams(func(string, int) bool { return true }))
+	})
+	t.Logf("a node got %.2f copies of a message with Gossipsub-Plus, and %.2f with Gossipsub-PushPull", plus, pushPull)
+	if pushPull > 0.75*plus {
+		t.Error("expected fewer copies with Gossipsub-PushPull")
+	}
+}
