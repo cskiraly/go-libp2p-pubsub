@@ -1,6 +1,7 @@
 package pubsub
 
 import (
+	"cmp"
 	"maps"
 	"slices"
 	"sync"
@@ -41,12 +42,14 @@ type neededMessage struct {
 
 	// the copies that have arrived and whose validation isn't over
 	copies map[*Message]struct{}
+	// peers that were told IDONTWANT when a copy arrived, and may not answer a request any more
+	declined map[peer.ID]struct{}
 }
 
 type offer struct {
 	topic     string
 	announced time.Time // the last IHAVE
-	requests  int       // number of requests sent to the peer
+	requests  int       // number of requests that the peer counts
 	requested time.Time // the last one, or zero
 }
 
@@ -125,6 +128,25 @@ func (rt *requestTracker) arrived(msgs []*Message) {
 	}
 }
 
+// sentIDontWant notes that p was told that the router doesn't want the messages.
+func (rt *requestTracker) sentIDontWant(p peer.ID, mids []string) {
+	if rt == nil {
+		return
+	}
+
+	rt.Lock()
+	defer rt.Unlock()
+
+	for _, mid := range mids {
+		if m, ok := rt.messages[mid]; ok {
+			if m.declined == nil {
+				m.declined = make(map[peer.ID]struct{})
+			}
+			m.declined[p] = struct{}{}
+		}
+	}
+}
+
 func (rt *requestTracker) dropOffer(m *neededMessage, p peer.ID) {
 	delete(m.offers, p)
 	rt.offers[p]--
@@ -170,12 +192,16 @@ func (rt *requestTracker) next(mid string) (peer.ID, bool) {
 		return "", false
 	}
 
-	// Peers that weren't asked yet come first, then the one asked longest ago. Among equal peers the
-	// order is random: if all routers preferred the same peers, these would get most of the requests.
+	// Peers that were told IDONTWANT come last. Among the others, those that weren't asked yet come
+	// first, then the one asked longest ago. Among equal peers the order is random: if all routers
+	// preferred the same peers, these would get most of the requests.
 	peers := slices.Collect(maps.Keys(m.offers))
 	shufflePeers(peers)
 	slices.SortFunc(peers, func(a, b peer.ID) int {
-		return m.offers[a].requested.Compare(m.offers[b].requested)
+		return cmp.Or(
+			compareMembership(m.declined, a, b),
+			m.offers[a].requested.Compare(m.offers[b].requested),
+		)
 	})
 
 	for _, p := range peers {
@@ -195,6 +221,20 @@ func (rt *requestTracker) next(mid string) (peer.ID, bool) {
 		return p, true
 	}
 	return "", false
+}
+
+// compareMembership orders the peers that aren't in the set before those that are.
+func compareMembership(set map[peer.ID]struct{}, a, b peer.ID) int {
+	_, inA := set[a]
+	_, inB := set[b]
+	switch {
+	case inA == inB:
+		return 0
+	case inB:
+		return -1
+	default:
+		return 1
+	}
 }
 
 // expireOffers drops the old offers, and returns the messages that are left. The heartbeat requests
@@ -267,8 +307,11 @@ func (rt *requestTracker) SendRPCCompleted(rpc *RPC, p peer.ID, _ time.Duration)
 	mids := rt.queuedRequests(rpc, p, func(m *neededMessage) {
 		m.windowEnd = now.Add(window)
 		if o, ok := m.offers[p]; ok {
-			o.requests++
 			o.requested = now
+			// A peer that was told IDONTWANT doesn't count the requests that it ignores.
+			if _, declined := m.declined[p]; !declined {
+				o.requests++
+			}
 		}
 	})
 	if len(mids) > 0 {
@@ -299,6 +342,7 @@ func (rt *requestTracker) OnClosedOutboundStream(p peer.ID) {
 		if _, ok := m.offers[p]; ok {
 			rt.dropOffer(m, p)
 		}
+		delete(m.declined, p)
 		if m.asked == p {
 			m.asked = ""
 			mids = append(mids, mid)

@@ -970,6 +970,7 @@ func (gs *GossipSubRouter) Preprocess(from peer.ID, msgs []*Message) {
 				idontwant := []*pb.ControlIDontWant{{MessageIDs: mids}}
 				out := rpcWithControl(nil, nil, nil, nil, nil, idontwant)
 				gs.sendRPC(p, out, true)
+				gs.requests.sentIDontWant(p, mids)
 			}
 		}
 	}
