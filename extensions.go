@@ -3,6 +3,7 @@ package pubsub
 import (
 	"errors"
 	"iter"
+	"sync"
 
 	"github.com/libp2p/go-libp2p-pubsub/partialmessages"
 	pubsub_pb "github.com/libp2p/go-libp2p-pubsub/pb"
@@ -13,6 +14,7 @@ import (
 type PeerExtensions struct {
 	TestExtension   bool
 	PartialMessages bool
+	PushPull        bool // pushpullext.go
 }
 
 type TestExtensionConfig struct {
@@ -44,6 +46,7 @@ func peerExtensionsFromRPC(rpc *RPC) PeerExtensions {
 	if hasPeerExtensions(rpc) {
 		out.TestExtension = rpc.Control.Extensions.GetTestExtension()
 		out.PartialMessages = rpc.Control.Extensions.GetPartialMessages()
+		out.PushPull = rpc.Control.Extensions.GetPushPull()
 	}
 	return out
 }
@@ -66,6 +69,15 @@ func (pe *PeerExtensions) ExtendRPC(rpc *RPC) *RPC {
 			rpc.Control.Extensions = &pubsub_pb.ControlExtensions{}
 		}
 		rpc.Control.Extensions.PartialMessages = &pe.PartialMessages
+	}
+	if pe.PushPull {
+		if rpc.Control == nil {
+			rpc.Control = &pubsub_pb.ControlMessage{}
+		}
+		if rpc.Control.Extensions == nil {
+			rpc.Control.Extensions = &pubsub_pb.ControlExtensions{}
+		}
+		rpc.Control.Extensions.PushPull = &pe.PushPull
 	}
 	return rpc
 }
@@ -91,6 +103,7 @@ type extensionsState struct {
 	testExtension     *testExtension
 
 	partialMessagesExtension partialMessageInterface
+	pushPullPeers            sync.Map // the peers with PushPull, for PushPullPeers
 }
 
 func newExtensionsState(myExtensions PeerExtensions, reportMisbehavior func(peer.ID), sendRPC func(peer.ID, *RPC, bool)) *extensionsState {
@@ -109,6 +122,9 @@ func (es *extensionsState) HandleRPC(rpc *RPC) error {
 		// We know this is the first message because we didn't have extensions
 		// for this peer, and we always set extensions on the first rpc.
 		es.peerExtensions[rpc.from] = peerExtensionsFromRPC(rpc)
+		if es.peerExtensions[rpc.from].PushPull {
+			es.pushPullPeers.Store(rpc.from, struct{}{})
+		}
 		if _, ok := es.sentExtensions[rpc.from]; ok {
 			// We just finished both sending and receiving the extensions
 			// control message.
@@ -131,6 +147,7 @@ func (es *extensionsState) OnNewIncomingStream(peer.ID, protocol.ID) {
 
 func (es *extensionsState) OnClosedIncomingStream(id peer.ID, _ protocol.ID) {
 	delete(es.peerExtensions, id)
+	es.pushPullPeers.Delete(id)
 	if len(es.peerExtensions) == 0 {
 		es.peerExtensions = make(map[peer.ID]PeerExtensions)
 	}

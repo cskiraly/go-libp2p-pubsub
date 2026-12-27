@@ -85,6 +85,9 @@ message ControlExtensions {
   // Experimental extensions must use field numbers larger than 0x200000 to be
   // encoded with 4 bytes
   optional bool testExtension = 6492434;
+
+  // The sender takes an announcement in place of a push (pushpullext.go).
+  optional bool pushPull = 244516817;
 }
 
 message PeerInfo {

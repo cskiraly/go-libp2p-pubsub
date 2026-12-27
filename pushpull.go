@@ -30,7 +30,7 @@ import (
 // peer can't send an IDONTWANT, so it doesn't follow these rules, and it gets the message as gossipsub
 // sends it, on top of the r pushes. So do the fanout peers of a router that isn't in the topic's mesh. A
 // peer that speaks v1.2 doesn't say whether it follows the rules, so a network should turn push-pull on
-// for all its nodes together.
+// for all its nodes together, or its nodes say it with WithPushPullExtension.
 //
 // A receiver ignores a peer's IHAVEs past MaxIHaveMessages RPCs in a heartbeat (controllimits.go), and a
 // mesh peer that ignores the announcement doesn't learn that this node has the message.
@@ -43,9 +43,10 @@ import (
 
 // pushPull holds WithPushPull's settings.
 type pushPull struct {
-	match  func(topic string) bool
-	r      int
-	choice *PushChoice // WithPushChoice
+	match    func(topic string) bool
+	r        int
+	choice   *PushChoice // WithPushChoice
+	countAll bool        // WithPushesCounted
 }
 
 // WithPushPull forwards the messages of the topics that match accepts by push and pull: to r mesh peers
@@ -122,7 +123,7 @@ func (pp *pushPull) split(cands []peer.ID, budget int) (push, announce []peer.ID
 // pushOrAnnounce splits a relayed message's mesh peers in tosend into those that get it now, which stay
 // in tosend, and those that get an IHAVE for it, which it takes out and returns. mesh are the topic's
 // mesh peers. Mesh peers without IDONTWANT, and direct and floodsub peers outside the mesh, keep getting
-// the message, and take no place in the budget. Event loop.
+// the message, and take no place in the budget, but for WithPushesCounted. Event loop.
 func (gs *GossipSubRouter) pushOrAnnounce(msg *Message, mid string, mesh, tosend map[peer.ID]struct{}) (announce []peer.ID) {
 	delete(tosend, msg.ReceivedFrom)
 	delete(tosend, msg.GetFrom())
@@ -139,9 +140,11 @@ func (gs *GossipSubRouter) pushOrAnnounce(msg *Message, mid string, mesh, tosend
 	cands := make([]peer.ID, 0, len(tosend))
 	rank := make(map[peer.ID]uint64, len(tosend))
 	for p := range tosend {
-		if _, inMesh := mesh[p]; inMesh && gs.feature(GossipSubFeatureIdontwant, gs.peers[p]) {
+		if _, inMesh := mesh[p]; inMesh && gs.feature(GossipSubFeatureIdontwant, gs.peers[p]) && gs.takesAnnouncements(p) {
 			cands = append(cands, p)
 			rank[p] = pushRank(gs.p.host.ID(), mid, p)
+		} else if inMesh && gs.pushPull.countAll {
+			budget = max(budget-1, 0)
 		}
 	}
 	if budget >= len(cands) && gs.pushPull.choice == nil {
