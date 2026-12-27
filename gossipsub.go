@@ -268,6 +268,11 @@ type GossipSubParams struct {
 	// It ignores the peer's further ones. It should be a few times the number of messages expected
 	// within OfferTTL. Used only with an IWantWindow.
 	MaxOffersPerPeer int
+
+	// GossipSteps is the number of equal steps over which the router spreads the gossip of a heartbeat
+	// until the next one. Each step sends the gossip for some of the peers. If it is zero or one, all
+	// gossip is sent at the heartbeat. More steps need a HistoryGossip that is less than HistoryLength.
+	GossipSteps int
 }
 
 func (params *GossipSubParams) validate() error {
@@ -281,6 +286,11 @@ func (params *GossipSubParams) validate() error {
 
 	if params.IWantWindow > 0 && (params.OfferTTL <= 0 || params.MaxOffersPerPeer <= 0) {
 		return fmt.Errorf("params OfferTTL=%s and MaxOffersPerPeer=%d must be positive with IWantWindow=%s", params.OfferTTL, params.MaxOffersPerPeer, params.IWantWindow)
+	}
+
+	if params.GossipSteps > 1 && params.HistoryGossip >= params.HistoryLength {
+		// the last steps would gossip about messages that have left the cache
+		return fmt.Errorf("param HistoryGossip=%d must be less than HistoryLength=%d with GossipSteps=%d", params.HistoryGossip, params.HistoryLength, params.GossipSteps)
 	}
 
 	// Bootstrappers set D=D_lo=D_hi=D_out=0
@@ -2046,6 +2056,10 @@ func (gs *GossipSubRouter) heartbeat() {
 		gs.emitGossip(topic, peers)
 	}
 
+	if gs.params.GossipSteps > 1 {
+		gs.spreadGossip()
+	}
+
 	// send coalesced GRAFT/PRUNE messages (will piggyback gossip)
 	gs.sendGraftPrune(tograft, toprune, noPX)
 
@@ -2281,6 +2295,33 @@ func (gs *GossipSubRouter) flush() {
 		delete(gs.control, p)
 		out := rpcWithControl(nil, nil, nil, ctl.Graft, ctl.Prune, nil)
 		gs.sendRPC(p, out, false)
+	}
+}
+
+// spreadGossip sends the pending gossip in GossipSteps steps until the next heartbeat. The gossip for one
+// peer goes out in one step, because the peer limits the number of IHAVE messages that it accepts. All
+// messages stay in the cache until then, because HistoryGossip is less than HistoryLength.
+func (gs *GossipSubRouter) spreadGossip() {
+	gossip := gs.gossip
+	gs.gossip = make(map[peer.ID][]*pb.ControlIHave)
+
+	peers := slices.Collect(maps.Keys(gossip))
+	shufflePeers(peers)
+
+	steps := gs.params.GossipSteps
+	for step := range steps {
+		batch := peers[step*len(peers)/steps : (step+1)*len(peers)/steps]
+		if len(batch) == 0 {
+			continue
+		}
+		delay := time.Duration(step) * gs.params.HeartbeatInterval / time.Duration(steps)
+		gs.runAfter(delay, func() {
+			for _, p := range batch {
+				if _, connected := gs.peers[p]; connected {
+					gs.sendRPC(p, rpcWithControl(nil, gossip[p], nil, nil, nil, nil), false)
+				}
+			}
+		})
 	}
 }
 
