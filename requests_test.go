@@ -74,6 +74,10 @@ func (f *fakePeer) announce(mids ...string) {
 	f.send(&pb.RPC{Control: &pb.ControlMessage{Ihave: []*pb.ControlIHave{{TopicID: &f.topic, MessageIDs: mids}}}})
 }
 
+func (f *fakePeer) dontWant(mids ...string) {
+	f.send(&pb.RPC{Control: &pb.ControlMessage{Idontwant: []*pb.ControlIDontWant{{MessageIDs: mids}}}})
+}
+
 func (f *fakePeer) push(data ...string) {
 	rpc := &pb.RPC{}
 	for _, d := range data {

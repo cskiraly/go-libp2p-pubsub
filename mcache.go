@@ -58,6 +58,12 @@ func (mc *MessageCache) Put(msg *Message) {
 	mc.history[0] = append(mc.history[0], CacheEntry{mid: mid, topic: msg.GetTopic()})
 }
 
+// hold adds a message that can be requested, but that isn't advertised yet and doesn't expire. A later
+// Put starts its time in the cache.
+func (mc *MessageCache) hold(msg *Message) {
+	mc.msgs[mc.msgID(msg)] = msg
+}
+
 func (mc *MessageCache) Get(mid string) (*Message, bool) {
 	m, ok := mc.msgs[mid]
 	return m, ok
