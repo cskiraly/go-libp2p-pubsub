@@ -46,6 +46,16 @@ func WithIHaveOnlyLimit() Option {
 	}
 }
 
+// IHaveLimit returns how many RPCs of a peer this node reads IHAVEs from in a heartbeat, and whether only
+// the RPCs with an IHAVE count. ok is false for a router other than gossipsub's.
+func (p *PubSub) IHaveLimit() (n int, ihaveOnly, ok bool) {
+	gs, ok := p.rt.(*GossipSubRouter)
+	if !ok {
+		return 0, false, false
+	}
+	return gs.params.MaxIHaveMessages, gs.limits.ihaveOnly, true
+}
+
 // ControlLimitStats returns what this node ignored at the limits. ok is false for a router other than
 // gossipsub's.
 func (p *PubSub) ControlLimitStats() (s ControlLimitStat, ok bool) {

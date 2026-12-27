@@ -27,8 +27,9 @@ const PushPullIHaves = 512
 
 // WithPushPullExtension tells the peers that this router takes announcements in place of pushes. With
 // WithPushPull, the router then uses push-pull only towards the peers that have said the same. Alone, it
-// still pushes to every mesh peer. The router's MaxIHaveMessages has to be PushPullIHaves or more, and
-// the limit has to count only the RPCs with an IHAVE (WithIHaveOnlyLimit); both come before this option.
+// still pushes to every mesh peer. The router has to receive as the field says, so these options come
+// before this one: a MaxIHaveMessages of PushPullIHaves or more, WithIHaveOnlyLimit, WithIWantDiscipline
+// and WithOfferTable.
 func WithPushPullExtension() Option {
 	return func(ps *PubSub) error {
 		gs, ok := ps.rt.(*GossipSubRouter)
@@ -38,6 +39,9 @@ func WithPushPullExtension() Option {
 		if gs.params.MaxIHaveMessages < PushPullIHaves || !gs.limits.ihaveOnly {
 			return fmt.Errorf("the push-pull extension needs a limit of at least %d RPCs with an IHAVE, not %d (IHAVEs only: %t)",
 				PushPullIHaves, gs.params.MaxIHaveMessages, gs.limits.ihaveOnly)
+		}
+		if gs.iwantAsked == nil || gs.offerTable == nil {
+			return fmt.Errorf("the push-pull extension requires WithIWantDiscipline and WithOfferTable first")
 		}
 		gs.extensions.myExtensions.PushPull = true
 		return nil

@@ -15,7 +15,7 @@ import (
 func extensionOpts() []Option {
 	params := DefaultGossipSubParams()
 	params.MaxIHaveMessages = PushPullIHaves
-	return []Option{WithGossipSubParams(params), WithIHaveOnlyLimit(), WithPushPullExtension()}
+	return []Option{WithGossipSubParams(params), WithIHaveOnlyLimit(), WithIWantDiscipline(200 * time.Millisecond), WithOfferTable(nil), WithPushPullExtension()}
 }
 
 // TestPushPullExtensionSplit checks that a relay with the extension announces only to the mesh peers
@@ -80,7 +80,7 @@ func TestPushPullExtensionSplit(t *testing.T) {
 // TestPushPullExtensionOptions checks what the option refuses, and that a router without it knows of no peers.
 func TestPushPullExtensionOptions(t *testing.T) {
 	synctestTest(t, func(t *testing.T) {
-		hosts := getDefaultHosts(t, 3)
+		hosts := getDefaultHosts(t, 6)
 		ps := getGossipsub(t.Context(), hosts[0])
 		if err := WithPushPullExtension()(ps); err == nil {
 			t.Error("accepted at gossipsub's limit of IHAVEs")
@@ -92,6 +92,16 @@ func TestPushPullExtensionOptions(t *testing.T) {
 		params.MaxIHaveMessages = PushPullIHaves
 		if err := WithPushPullExtension()(getGossipsub(t.Context(), hosts[1], WithGossipSubParams(params))); err == nil {
 			t.Error("accepted with a limit that counts every RPC with a control message")
+		}
+		if err := WithPushPullExtension()(getGossipsub(t.Context(), hosts[3], WithGossipSubParams(params), WithIHaveOnlyLimit())); err == nil {
+			t.Error("accepted on a router that asks every announcer")
+		}
+		if err := WithPushPullExtension()(getGossipsub(t.Context(), hosts[4], WithGossipSubParams(params), WithIHaveOnlyLimit(), WithIWantDiscipline(time.Second))); err == nil {
+			t.Error("accepted on a router that forgets the other announcers")
+		}
+		full := getGossipsub(t.Context(), hosts[5], extensionOpts()...)
+		if n, ihaveOnly, ok := full.IHaveLimit(); n != PushPullIHaves || !ihaveOnly || !ok {
+			t.Errorf("a limit of %d IHAVEs, alone %t, known %t", n, ihaveOnly, ok)
 		}
 		if err := WithPushPullExtension()(getPubsub(t.Context(), hosts[2])); err == nil {
 			t.Error("accepted on a router other than gossipsub's")

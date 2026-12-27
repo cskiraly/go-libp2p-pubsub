@@ -268,7 +268,8 @@ func TestPushPullRank(t *testing.T) {
 }
 
 // TestAnnounceLimit checks that a peer that was sent as many IHAVEs within a heartbeat as it reads gets
-// the message in place of one more, and that only RPCs with an IHAVE count.
+// the message in place of one more, and that only RPCs with an IHAVE count, or every one with a control
+// message under WithAnnounceLimitAnyControl.
 func TestAnnounceLimit(t *testing.T) {
 	const limit = 3
 	control := func(kind string) *RPC {
@@ -281,17 +282,25 @@ func TestAnnounceLimit(t *testing.T) {
 		kind   string
 		sent   int // before the message is relayed
 		wait   time.Duration
+		any    bool // WithAnnounceLimitAnyControl
 		pushes int
 	}{
 		"below the limit":         {kind: "IHAVE", sent: 2, pushes: 1},
 		"at the limit":            {kind: "IHAVE", sent: 3, pushes: 2},
 		"a heartbeat later":       {kind: "IHAVE", sent: 3, wait: time.Second, pushes: 1},
 		"IDONTWANTs do not count": {kind: "IDONTWANT", sent: 9, pushes: 1},
+		"IDONTWANTs count":        {kind: "IDONTWANT", sent: 3, any: true, pushes: 2},
+		"too few IDONTWANTs":      {kind: "IDONTWANT", sent: 2, any: true, pushes: 1},
+		"IHAVEs count, too":       {kind: "IHAVE", sent: 3, any: true, pushes: 2},
 	} {
 		t.Run(name, func(t *testing.T) {
 			synctestTest(t, func(t *testing.T) {
 				peers := []peer.ID{"a", "b"}
-				ownGossipNode(t, []Option{WithPushPull(anyTopic, 1), WithAnnounceLimit(limit)}, peers, func(ps *PubSub, gs *GossipSubRouter, q map[peer.ID]*rpcQueue) {
+				opts := []Option{WithPushPull(anyTopic, 1), WithAnnounceLimit(limit)}
+				if c.any {
+					opts = append(opts, WithAnnounceLimitAnyControl())
+				}
+				ownGossipNode(t, opts, peers, func(ps *PubSub, gs *GossipSubRouter, q map[peer.ID]*rpcQueue) {
 					defer meshOf(gs, "t", peers)()
 					for _, p := range peers {
 						for range c.sent {
@@ -326,6 +335,9 @@ func TestAnnounceLimit(t *testing.T) {
 func TestPushPullOptions(t *testing.T) {
 	synctestTest(t, func(t *testing.T) {
 		ps := getGossipsub(t.Context(), getDefaultHosts(t, 1)[0])
+		if err := WithAnnounceLimitAnyControl()(ps); err == nil {
+			t.Error("accepted WithAnnounceLimitAnyControl without a limit")
+		}
 		if err := WithAnnounceLimit(10)(ps); err == nil {
 			t.Error("an announcement limit accepted without push-pull")
 		}

@@ -187,12 +187,13 @@ func pushRank(self peer.ID, mid string, p peer.ID) uint64 {
 
 // announceLimit holds WithAnnounceLimit's limit and the IHAVEs sent to each peer.
 type announceLimit struct {
-	n      int
-	sent   map[peer.ID]*sendTimes
-	pushed atomic.Int64
+	n          int
+	anyControl bool // WithAnnounceLimitAnyControl
+	sent       map[peer.ID]*sendTimes
+	pushed     atomic.Int64
 }
 
-// sendTimes holds the times of the last RPCs with an IHAVE sent to a peer, in a ring.
+// sendTimes holds the times of the last RPCs sent to a peer that count toward its limit, in a ring.
 type sendTimes struct {
 	at   []time.Time
 	next int
@@ -216,6 +217,20 @@ func WithAnnounceLimit(n int) Option {
 	}
 }
 
+// WithAnnounceLimitAnyControl counts every RPC with a control message toward WithAnnounceLimit's n, and
+// not only those with an IHAVE. It suits peers that count that way, as gossipsub routers do without
+// WithIHaveOnlyLimit, and peers of which it isn't known. Requires WithAnnounceLimit first.
+func WithAnnounceLimitAnyControl() Option {
+	return func(ps *PubSub) error {
+		gs, ok := ps.rt.(*GossipSubRouter)
+		if !ok || gs.announceLimit == nil {
+			return fmt.Errorf("counting every control message toward an announcement limit requires WithAnnounceLimit first")
+		}
+		gs.announceLimit.anyControl = true
+		return nil
+	}
+}
+
 // AnnounceLimitPushes returns how many messages WithAnnounceLimit pushed in place of an IHAVE. ok is
 // false without it.
 func (p *PubSub) AnnounceLimitPushes() (pushes int64, ok bool) {
@@ -226,10 +241,11 @@ func (p *PubSub) AnnounceLimitPushes() (pushes int64, ok bool) {
 	return gs.announceLimit.pushed.Load(), true
 }
 
-// noteAnnounceSent counts an RPC with ctl toward p's limit, if it carries an IHAVE. Event loop.
+// noteAnnounceSent counts an RPC with ctl toward p's limit, if it carries an IHAVE or every RPC with a
+// control message counts. Event loop.
 func (gs *GossipSubRouter) noteAnnounceSent(p peer.ID, ctl *pb.ControlMessage) {
 	al := gs.announceLimit
-	if al == nil || len(ctl.GetIhave()) == 0 {
+	if al == nil || ctl == nil || !al.anyControl && len(ctl.GetIhave()) == 0 {
 		return
 	}
 	t := al.sent[p]
