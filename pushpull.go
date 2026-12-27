@@ -43,10 +43,11 @@ import (
 
 // pushPull holds WithPushPull's settings.
 type pushPull struct {
-	match    func(topic string) bool
-	r        int
-	choice   *PushChoice // WithPushChoice
-	countAll bool        // WithPushesCounted
+	match       func(topic string) bool
+	r           int
+	choice      *PushChoice // WithPushChoice
+	countAll    bool        // WithPushesCounted
+	byExtension bool        // WithPushPullByExtension
 }
 
 // WithPushPull forwards the messages of the topics that match accepts by push and pull: to r mesh peers

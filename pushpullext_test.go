@@ -25,31 +25,39 @@ func TestPushPullExtensionSplit(t *testing.T) {
 	for name, c := range map[string]struct {
 		said           []peer.ID
 		own, off       bool // off: the relay doesn't have the extension
+		silent         bool // WithPushPullByExtension: the relay heeds the extension and doesn't say it
 		counted        bool // WithPushesCounted
 		r              int  // 0: 1
 		pushes, offers int
 	}{
-		"nobody has it":                {pushes: 6},
-		"half have it":                 {said: []peer.ID{"b", "d", "e"}, pushes: 4, offers: 2},
-		"one has it, within r":         {said: []peer.ID{"c"}, pushes: 6},
-		"all have it":                  {said: peers, pushes: 1, offers: 5},
-		"the publisher":                {said: peers, own: true, pushes: 6},
-		"a relay that doesn't have it": {said: []peer.ID{"b"}, off: true, pushes: 1, offers: 5},
-		"half have it, counted":        {said: []peer.ID{"b", "d", "e"}, counted: true, pushes: 3, offers: 3},
-		"five have it, counted, r 2":   {said: peers[1:], counted: true, r: 2, pushes: 2, offers: 4},
-		"all have it, counted":         {said: peers, counted: true, pushes: 1, offers: 5},
-		"nobody has it, counted":       {counted: true, pushes: 6},
+		"nobody has it":                 {pushes: 6},
+		"half have it":                  {said: []peer.ID{"b", "d", "e"}, pushes: 4, offers: 2},
+		"one has it, within r":          {said: []peer.ID{"c"}, pushes: 6},
+		"all have it":                   {said: peers, pushes: 1, offers: 5},
+		"the publisher":                 {said: peers, own: true, pushes: 6},
+		"a relay that doesn't have it":  {said: []peer.ID{"b"}, off: true, pushes: 1, offers: 5},
+		"half have it, counted":         {said: []peer.ID{"b", "d", "e"}, counted: true, pushes: 3, offers: 3},
+		"five have it, counted, r 2":    {said: peers[1:], counted: true, r: 2, pushes: 2, offers: 4},
+		"all have it, counted":          {said: peers, counted: true, pushes: 1, offers: 5},
+		"nobody has it, counted":        {counted: true, pushes: 6},
+		"half have it, unsaid":          {said: []peer.ID{"b", "d", "e"}, silent: true, pushes: 4, offers: 2},
+		"half have it, unsaid, counted": {said: []peer.ID{"b", "d", "e"}, silent: true, counted: true, pushes: 3, offers: 3},
 	} {
 		t.Run(name, func(t *testing.T) {
 			synctestTest(t, func(t *testing.T) {
 				opts := []Option{WithPushPull(anyTopic, max(c.r, 1))}
-				if !c.off {
+				if c.silent {
+					opts = append(opts, WithPushPullByExtension())
+				} else if !c.off {
 					opts = append(opts, extensionOpts()...)
 				}
 				if c.counted {
 					opts = append(opts, WithPushesCounted())
 				}
 				ownGossipNode(t, opts, peers, func(_ *PubSub, gs *GossipSubRouter, q map[peer.ID]*rpcQueue) {
+					if says := gs.extensions.myExtensions.PushPull; says != (!c.off && !c.silent) {
+						t.Errorf("the relay says the extension: %t", says)
+					}
 					defer meshOf(gs, "t", peers)()
 					for _, p := range c.said {
 						gs.extensions.peerExtensions[p] = PeerExtensions{PushPull: true}
@@ -105,6 +113,9 @@ func TestPushPullExtensionOptions(t *testing.T) {
 		}
 		if err := WithPushPullExtension()(getPubsub(t.Context(), hosts[2])); err == nil {
 			t.Error("accepted on a router other than gossipsub's")
+		}
+		if err := WithPushPullByExtension()(ps); err == nil {
+			t.Error("heeds the peers' extension without push-pull")
 		}
 		if err := WithPushesCounted()(ps); err == nil {
 			t.Error("counts pushes without push-pull and the extension")
