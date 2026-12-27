@@ -25,6 +25,8 @@ type TimeCache interface {
 	// Depending on the implementation strategy, it may or may not update the expiry of
 	// an existing entry.
 	Has(string) bool
+	// Remove removes an id from the cache, if it is there.
+	Remove(string)
 	// Done signals that the user is done with this cache, which it may stop background threads
 	// and relinquish resources.
 	Done()

@@ -65,3 +65,19 @@ func TestFirstSeenCacheNotFoundAfterExpire(t *testing.T) {
 		}
 	})
 }
+
+func TestFirstSeenCacheRemove(t *testing.T) {
+	synctestTest(t, func(t *testing.T) {
+		tc := newFirstSeenCache(time.Minute)
+		defer tc.Done()
+
+		tc.Add("test")
+		tc.Remove("test")
+		if tc.Has("test") {
+			t.Fatal("should have removed this key")
+		}
+		if !tc.Add("test") {
+			t.Fatal("should be able to add the key again")
+		}
+	})
+}

@@ -702,7 +702,12 @@ func (ps *peerScore) ValidateMessage(msg *Message) {
 
 	// the pubsub subsystem is beginning validation; create a record to track time in
 	// the validation pipeline with an accurate firstSeen time.
-	_ = ps.deliveries.getRecord(ps.idGen.ID(msg))
+	drec := ps.deliveries.getRecord(ps.idGen.ID(msg))
+	if drec.status == deliveryThrottled {
+		// an earlier copy wasn't validated, so this one tells whether the message is valid
+		drec.status = deliveryUnknown
+		drec.peers = make(map[peer.ID]struct{})
+	}
 }
 
 func (ps *peerScore) DeliverMessage(msg *Message) {

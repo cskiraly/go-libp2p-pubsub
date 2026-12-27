@@ -8,6 +8,8 @@ import (
 	"testing"
 	"time"
 
+	pb "github.com/libp2p/go-libp2p-pubsub/pb"
+
 	"github.com/libp2p/go-libp2p/core/peer"
 )
 
@@ -274,6 +276,47 @@ func TestValidateOverload(t *testing.T) {
 			})
 		})
 	}
+}
+
+func TestValidateAnotherCopyAfterThrottle(t *testing.T) {
+	synctestTest(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		const topic = "foobar"
+
+		hosts := getDefaultHosts(t, 3)
+		psubs := getPubsubs(ctx, hosts,
+			WithMessageIdFn(func(m *pb.Message) string { return string(m.Data) }),
+			WithMessageSignaturePolicy(StrictNoSign))
+		sub, err := psubs[0].Subscribe(topic)
+		if err != nil {
+			t.Fatal(err)
+		}
+		release := make(chan struct{})
+		err = psubs[0].RegisterTopicValidator(topic, func(context.Context, peer.ID, *Message) bool {
+			<-release
+			return true
+		}, WithValidatorConcurrency(1))
+		if err != nil {
+			t.Fatal(err)
+		}
+		connect(t, hosts[0], hosts[1])
+		connect(t, hosts[0], hosts[2])
+		time.Sleep(100 * time.Millisecond)
+
+		// the first message occupies the validator, so the second one is dropped
+		psubs[1].Publish(topic, []byte("first"))
+		time.Sleep(100 * time.Millisecond)
+		psubs[1].Publish(topic, []byte("second"))
+		time.Sleep(100 * time.Millisecond)
+		close(release)
+		assertReceive(t, sub, []byte("first"))
+		assertNeverReceives(t, sub, time.Second)
+
+		// another copy gets in
+		psubs[2].Publish(topic, []byte("second"))
+		assertReceive(t, sub, []byte("second"))
+	})
 }
 
 func TestValidateAssortedOptions(t *testing.T) {

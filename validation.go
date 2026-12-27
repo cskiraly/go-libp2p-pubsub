@@ -373,7 +373,7 @@ loop:
 			}()
 		default:
 			v.p.logger.Debug("message validation throttled; dropping message from peer", "peer", src)
-			v.tracer.RejectMessage(msg, RejectValidationThrottled)
+			v.rejectThrottled(msg)
 		}
 		return nil
 	}
@@ -385,6 +385,14 @@ loop:
 
 	// no async validators, accepted message
 	return onValid(msg)
+}
+
+// rejectThrottled drops a message that wasn't validated because too many validations are running. The
+// message is no longer seen then, so that another copy of it can be validated.
+func (v *validation) rejectThrottled(msg *Message) {
+	// in this order, so that the tracers are done with this copy before the next one comes
+	v.tracer.RejectMessage(msg, RejectValidationThrottled)
+	v.p.seenMessages.Remove(v.p.idGen.ID(msg))
 }
 
 func (v *validation) validateSignature(msg *Message) bool {
@@ -417,7 +425,7 @@ func (v *validation) doValidateTopic(vals []*validatorImpl, src peer.ID, msg *Me
 		return
 	case validationThrottled:
 		v.p.logger.Debug("message validation throttled; ignoring message from peer", "peer", src)
-		v.tracer.RejectMessage(msg, RejectValidationThrottled)
+		v.rejectThrottled(msg)
 
 	default:
 		// BUG: this would be an internal programming error, so a panic seems appropiate.

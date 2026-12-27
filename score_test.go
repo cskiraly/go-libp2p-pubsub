@@ -630,6 +630,18 @@ func TestScoreRejectMessageDeliveries(t *testing.T) {
 			t.Fatalf("Score: %f. Expected %f", aScore, expected)
 		}
 
+		// another copy of the throttled message is validated, and a rejection counts
+		peerC := peer.ID("C")
+		ps.OnNewOutboundStream(peerC, "myproto")
+		msg3 := Message{ReceivedFrom: peerC, Message: pbMsg}
+		ps.ValidateMessage(&msg3)
+		ps.RejectMessage(&msg3, RejectValidationFailed)
+		cScore := ps.Score(peerC)
+		expected = -1.0
+		if cScore != expected {
+			t.Fatalf("Score: %f. Expected %f", cScore, expected)
+		}
+
 		// now clear the delivery record
 		ps.deliveries.head.expire = time.Now()
 		time.Sleep(1 * time.Millisecond)
