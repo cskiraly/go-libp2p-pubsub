@@ -301,7 +301,7 @@ func TestRetryChecksAgain(t *testing.T) {
 	for name, change := range map[string]func(gs *GossipSubRouter, p peer.ID){
 		"topic left":      func(gs *GossipSubRouter, _ peer.ID) { gs.Leave("test") },
 		"score too low":   func(gs *GossipSubRouter, _ peer.ID) { gs.gossipThreshold = 1 },
-		"message seen":    func(gs *GossipSubRouter, _ peer.ID) { gs.p.markSeen("msg") },
+		"message arrived": func(gs *GossipSubRouter, _ peer.ID) { gs.p.markDelivered("msg") },
 		"offer too old":   func(gs *GossipSubRouter, _ peer.ID) { gs.params.OfferTTL = testWindow / 2 },
 		"no stream":       func(gs *GossipSubRouter, p peer.ID) { delete(gs.peers, p) },
 		"nothing changed": nil,
@@ -447,6 +447,153 @@ func TestOfferLimits(t *testing.T) {
 		time.Sleep(time.Duration(params.HistoryLength+1) * params.HeartbeatInterval)
 		if n := offers(); n != 0 {
 			t.Errorf("expected all offers to expire, got %d", n)
+		}
+	})
+}
+
+// blockValidation is an option with which a validation worker is busy with its first message until
+// release is called.
+func blockValidation() (opt Option, release func()) {
+	blocked := make(chan struct{})
+	validator := func(context.Context, peer.ID, *Message) bool {
+		<-blocked
+		return true
+	}
+	return WithDefaultValidator(validator, WithValidatorInline(true)), func() { close(blocked) }
+}
+
+func TestRequestAfterFullValidationQueue(t *testing.T) {
+	synctestTest(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		block, release := blockValidation()
+		defer release()
+		_, peers := newNodeWithFakePeers(ctx, t, 2, WithGossipSubParams(requestParams()), block,
+			WithValidateWorkers(1), WithValidateQueueSize(1))
+
+		// one message is being validated, one fills the queue, and the third one is lost, as is another
+		// copy of the second
+		for _, data := range []string{"first", "second", "third", "second"} {
+			peers[0].push(data)
+			time.Sleep(20 * time.Millisecond)
+		}
+		peers[1].announce("first", "second", "third")
+		time.Sleep(20 * time.Millisecond)
+		for mid, expected := range map[string]int{"first": 0, "second": 0, "third": 1} {
+			if n := len(peers[1].requests(mid)); n != expected {
+				t.Errorf("expected %d requests for the %s message, got %d", expected, mid, n)
+			}
+		}
+
+		// the answer is lost too: the next request goes out when the window ends
+		peers[0].announce("third")
+		peers[1].push("third")
+		time.Sleep(testWindow / 2)
+		if n := len(peers[0].requests("third")); n != 0 {
+			t.Errorf("expected no request within the window, got %d", n)
+		}
+		time.Sleep(testWindow / 2)
+		if n := len(peers[0].requests("third")); n != 1 {
+			t.Errorf("expected 1 request after the window, got %d", n)
+		}
+	})
+}
+
+func TestRequestAfterThrottledValidation(t *testing.T) {
+	synctestTest(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		block, release := blockValidation()
+		ps, peers := newNodeWithFakePeers(ctx, t, 2, WithGossipSubParams(requestParams()), block,
+			WithValidateWorkers(1), WithValidateThrottle(0)) // no validation in the background
+		err := ps.RegisterTopicValidator("test", func(context.Context, peer.ID, *Message) bool { return true })
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		// the first message is being validated, and the second one waits
+		peers[0].push("first", "second")
+		time.Sleep(time.Second)
+		peers[1].announce("second")
+		time.Sleep(2 * testWindow)
+		if n := len(peers[1].requests("second")); n != 0 {
+			t.Errorf("expected no request while a copy waits, got %d", n)
+		}
+
+		release()
+		time.Sleep(20 * time.Millisecond)
+		if n := len(peers[1].requests("second")); n != 1 {
+			t.Errorf("expected 1 request as soon as the copy is lost, got %d", n)
+		}
+	})
+}
+
+// The router requests a message again only when it has lost all copies that it got, in whatever order.
+func TestRequestAfterSeveralCopies(t *testing.T) {
+	losses := []func(rt *requestTracker, msg *Message){
+		func(rt *requestTracker, msg *Message) { rt.RejectMessage(msg, RejectInvalidSignature) },
+		func(rt *requestTracker, msg *Message) { rt.DuplicateMessage(msg) },
+		func(rt *requestTracker, msg *Message) { rt.RejectMessage(msg, RejectValidationThrottled) },
+	}
+	for first := range losses {
+		synctestTest(t, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			ps, peers := newNodeWithFakePeers(ctx, t, 1, WithGossipSubParams(requestParams()))
+
+			var copies []*Message
+			for range losses {
+				copies = append(copies, &Message{Message: &pb.Message{Topic: proto.String("test"), Data: []byte("msg")}})
+			}
+			withGSRouter(ps, func(gs *GossipSubRouter) { gs.requests.arrived(copies) })
+			peers[0].announce("msg")
+			for i := range losses {
+				time.Sleep(20 * time.Millisecond)
+				if n := len(peers[0].requests("msg")); n != 0 {
+					t.Errorf("expected no request after losing %d copies, got %d", i, n)
+				}
+				lose := (first + i) % len(losses)
+				withGSRouter(ps, func(gs *GossipSubRouter) { losses[lose](gs.requests, copies[lose]) })
+			}
+			time.Sleep(20 * time.Millisecond)
+			if n := len(peers[0].requests("msg")); n != 1 {
+				t.Errorf("expected 1 request after losing all copies, got %d", n)
+			}
+		})
+	}
+}
+
+// The router keeps nothing about its own messages, and nothing about others once they have arrived.
+func TestRequestTrackerForgets(t *testing.T) {
+	synctestTest(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		ps, peers := newNodeWithFakePeers(ctx, t, 1, WithGossipSubParams(requestParams()))
+		stored := func() (n int) {
+			withGSRouter(ps, func(gs *GossipSubRouter) {
+				gs.requests.Lock()
+				defer gs.requests.Unlock()
+				n = len(gs.requests.messages) + len(gs.requests.offers)
+			})
+			return n
+		}
+
+		ps.Publish("test", []byte("own"))
+		peers[0].announce("other")
+		time.Sleep(5 * time.Millisecond)
+		peers[0].push("other")
+		time.Sleep(20 * time.Millisecond)
+		if n := stored(); n != 0 {
+			t.Errorf("expected nothing to be stored, got %d entries", n)
+		}
+
+		// a message that a peer has announced before the router publishes it
+		peers[0].announce("own and announced")
+		time.Sleep(5 * time.Millisecond)
+		ps.Publish("test", []byte("own and announced"))
+		time.Sleep(time.Second)
+		if n := stored(); n != 0 {
+			t.Errorf("expected nothing to be stored after a heartbeat, got %d entries", n)
 		}
 	})
 }
