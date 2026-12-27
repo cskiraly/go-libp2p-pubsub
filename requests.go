@@ -29,6 +29,10 @@ type requestTracker struct {
 	offers map[peer.ID]int
 	// peers whose full send queue dropped a request since the last heartbeat
 	full map[peer.ID]struct{}
+	// time of the last answer of each peer
+	answered map[peer.ID]time.Time
+	// peers that have answered nothing since a request, with a message that they owe
+	parked map[peer.ID]string
 }
 
 // neededMessage is a message that the router doesn't have, by what it knows of it.
@@ -64,6 +68,8 @@ func newRequestTracker(gs *GossipSubRouter) *requestTracker {
 		messages: make(map[string]*neededMessage),
 		offers:   make(map[peer.ID]int),
 		full:     make(map[peer.ID]struct{}),
+		answered: make(map[peer.ID]time.Time),
+		parked:   make(map[peer.ID]string),
 	}
 }
 
@@ -125,6 +131,33 @@ func (rt *requestTracker) arrived(msgs []*Message) {
 			m.copies = make(map[*Message]struct{})
 		}
 		m.copies[msg] = struct{}{}
+		rt.noteAnswer(msg)
+	}
+}
+
+// noteAnswer ends the parking of the peer that sent the message, if the message was requested from it.
+func (rt *requestTracker) noteAnswer(msg *Message) {
+	mid, p := rt.gs.p.idGen.ID(msg), msg.ReceivedFrom
+	requested := rt.parked[p] == mid
+	if m, ok := rt.messages[mid]; ok && m.offers[p] != nil && !m.offers[p].requested.IsZero() {
+		requested = true
+	}
+	if requested {
+		rt.answered[p] = time.Now()
+		delete(rt.parked, p)
+	}
+}
+
+// parkSilentPeer parks the peer that the message was requested from last, if it has answered nothing
+// since. The request window is over, and the message is still missing.
+func (rt *requestTracker) parkSilentPeer(mid string, m *neededMessage) {
+	p := m.asked
+	o, ok := m.offers[p]
+	if !ok {
+		return
+	}
+	if _, declined := m.declined[p]; !declined && !rt.answered[p].After(o.requested) {
+		rt.parked[p] = mid
 	}
 }
 
@@ -191,15 +224,18 @@ func (rt *requestTracker) next(mid string) (peer.ID, bool) {
 	if !ok || m.requested(now) || len(m.copies) > 0 || gs.p.deliveredMessages.Has(mid) {
 		return "", false
 	}
+	rt.parkSilentPeer(mid, m)
 
-	// Peers that were told IDONTWANT come last. Among the others, those that weren't asked yet come
-	// first, then the one asked longest ago. Among equal peers the order is random: if all routers
-	// preferred the same peers, these would get most of the requests.
+	// Peers that were told IDONTWANT come last, and before them those that are parked. Among the
+	// others, those that weren't asked yet come first, then the one asked longest ago. Among equal
+	// peers the order is random: if all routers preferred the same peers, these would get most of the
+	// requests.
 	peers := slices.Collect(maps.Keys(m.offers))
 	shufflePeers(peers)
 	slices.SortFunc(peers, func(a, b peer.ID) int {
 		return cmp.Or(
 			compareMembership(m.declined, a, b),
+			compareMembership(rt.parked, a, b),
 			m.offers[a].requested.Compare(m.offers[b].requested),
 		)
 	})
@@ -223,10 +259,10 @@ func (rt *requestTracker) next(mid string) (peer.ID, bool) {
 	return "", false
 }
 
-// compareMembership orders the peers that aren't in the set before those that are.
-func compareMembership(set map[peer.ID]struct{}, a, b peer.ID) int {
-	_, inA := set[a]
-	_, inB := set[b]
+// compareMembership orders the peers that aren't in the map before those that are.
+func compareMembership[V any](peers map[peer.ID]V, a, b peer.ID) int {
+	_, inA := peers[a]
+	_, inB := peers[b]
 	switch {
 	case inA == inB:
 		return 0
@@ -349,6 +385,8 @@ func (rt *requestTracker) OnClosedOutboundStream(p peer.ID) {
 		}
 	}
 	delete(rt.full, p)
+	delete(rt.answered, p)
+	delete(rt.parked, p)
 	rt.requestAfter(0, mids)
 }
 
@@ -369,9 +407,14 @@ func (rt *requestTracker) RejectMessage(msg *Message, reason string) {
 	}
 }
 
-// DuplicateMessage is called for a copy too that another one has overtaken on the way to validation.
+// DuplicateMessage takes note of a late answer. It is called for a copy too that another one has
+// overtaken on the way to validation.
 func (rt *requestTracker) DuplicateMessage(msg *Message) {
 	rt.copyDone(msg)
+
+	rt.Lock()
+	defer rt.Unlock()
+	rt.noteAnswer(msg)
 }
 
 // copyDone notes that validation won't tell anything about the message from this copy. If it was the last

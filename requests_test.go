@@ -548,7 +548,7 @@ func TestRequestAfterIDontWant(t *testing.T) {
 		defer cancel()
 		params := requestParams()
 		params.IDontWantMessageThreshold = 1
-		_, peers := newNodeWithFakePeers(ctx, t, 10, WithGossipSubParams(params),
+		ps, peers := newNodeWithFakePeers(ctx, t, 10, WithGossipSubParams(params),
 			WithValidateThrottle(0), // loses every message
 			WithDefaultValidator(func(context.Context, peer.ID, *Message) bool { return true }))
 
@@ -586,6 +586,111 @@ func TestRequestAfterIDontWant(t *testing.T) {
 		}
 		if n != 1 {
 			t.Errorf("expected 1 request to the peers that were told, got %d", n)
+		}
+
+		// the peer that was asked first had a reason not to answer
+		withGSRouter(ps, func(gs *GossipSubRouter) {
+			for _, p := range told {
+				if _, parked := gs.requests.parked[p.ID()]; parked {
+					t.Error("expected a peer that was told IDONTWANT not to be parked")
+				}
+			}
+		})
+	})
+}
+
+// A peer that doesn't answer is asked last, until it answers again.
+func TestRequestLastFromSilentPeers(t *testing.T) {
+	synctestTest(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		ps, peers := newNodeWithFakePeers(ctx, t, 2, WithGossipSubParams(requestParams()))
+		parked := func() (n int) {
+			withGSRouter(ps, func(gs *GossipSubRouter) { n = len(gs.requests.parked) })
+			return n
+		}
+
+		// Both peers offer a message. The first one is asked and is silent, the second one answers.
+		silent, answering := peers[0], peers[1]
+		silent.announce("first")
+		time.Sleep(20 * time.Millisecond)
+		answering.announce("first")
+		time.Sleep(testWindow)
+		answering.push("first")
+		time.Sleep(20 * time.Millisecond)
+		if n := parked(); n != 1 {
+			t.Fatalf("expected 1 parked peer, got %d", n)
+		}
+
+		// it is asked if nobody else offers the message
+		silent.announce("second")
+		time.Sleep(20 * time.Millisecond)
+		if n := len(silent.requests("second")); n != 1 {
+			t.Errorf("expected 1 request to the only peer that offers the message, got %d", n)
+		}
+
+		// a copy that it wasn't asked for changes nothing, even if it had offered the message
+		answering.announce("unasked")
+		time.Sleep(20 * time.Millisecond)
+		silent.announce("unasked")
+		time.Sleep(20 * time.Millisecond)
+		silent.push("unasked")
+		time.Sleep(20 * time.Millisecond)
+		if n := parked(); n != 1 {
+			t.Errorf("expected the peer to be parked after an unasked message, got %d parked peers", n)
+		}
+
+		// a copy of the message that it owes does, although another copy came first
+		silent.push("first")
+		time.Sleep(20 * time.Millisecond)
+		if n := parked(); n != 0 {
+			t.Errorf("expected no parked peer after the answer, got %d", n)
+		}
+	})
+}
+
+// A peer that is slow with one message but delivers another isn't parked.
+func TestAnsweringPeerIsNotParked(t *testing.T) {
+	synctestTest(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		ps, peers := newNodeWithFakePeers(ctx, t, 1, WithGossipSubParams(requestParams()))
+		peers[0].announce("a", "b")
+		time.Sleep(20 * time.Millisecond)
+		peers[0].push("a")
+		time.Sleep(testWindow)
+		if n := len(peers[0].requests("b")); n != 2 {
+			t.Errorf("expected 2 requests for the missing message, got %d", n)
+		}
+		withGSRouter(ps, func(gs *GossipSubRouter) {
+			if n := len(gs.requests.parked); n != 0 {
+				t.Errorf("expected no parked peer, got %d", n)
+			}
+		})
+	})
+}
+
+// Among several offers, a retry goes to a peer that isn't parked.
+func TestRetryAvoidsParkedPeers(t *testing.T) {
+	synctestTest(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		ps, peers := newNodeWithFakePeers(ctx, t, 10, WithGossipSubParams(requestParams()))
+		good := peers[7]
+		withGSRouter(ps, func(gs *GossipSubRouter) {
+			for _, p := range peers[1:] {
+				if p != good {
+					gs.requests.parked[p.ID()] = "another message"
+				}
+			}
+		})
+		for _, p := range peers {
+			p.announce("msg")
+			time.Sleep(5 * time.Millisecond)
+		}
+		time.Sleep(testWindow)
+		if n := len(good.requests("msg")); n != 1 {
+			t.Errorf("expected 1 request to the peer that isn't parked, got %d", n)
 		}
 	})
 }
