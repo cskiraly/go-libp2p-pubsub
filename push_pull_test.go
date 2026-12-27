@@ -19,6 +19,7 @@ func newPushPullNode(ctx context.Context, t *testing.T) (*PubSub, []*fakePeer) {
 	params.PushPull = func(topic string, size int) bool { return topic == "test" && size >= 5 }
 	params.PushPullPeers = 2
 	params.IDontWantMessageThreshold = 5
+	params.MaxIHaveMessages = 100
 	ps, peers := newNodeWithFakePeers(ctx, t, 7, WithGossipSubParams(params))
 	withGSRouter(ps, func(gs *GossipSubRouter) {
 		for _, f := range peers {
@@ -211,4 +212,89 @@ func TestPushPullNeedsRequestWindow(t *testing.T) {
 	if err := params.validate(); err == nil {
 		t.Error("expected push-pull without a request window to be refused")
 	}
+}
+
+// A router pushes to a peer that would ignore another IHAVE.
+func TestPushPullAtIHaveLimit(t *testing.T) {
+	const limit = 3
+	forEachMessage := func(ps *PubSub, peers []*fakePeer, first, n int, check func(msg string, i int)) {
+		withGSRouter(ps, func(gs *GossipSubRouter) { gs.params.MaxIHaveMessages = limit })
+		for i := range n {
+			msg := strings.Repeat("x", first+i)
+			peers[1].dontWant(msg)
+			peers[2].dontWant(msg) // so that the router pushes to no other peer
+			time.Sleep(5 * time.Millisecond)
+			peers[0].push(msg)
+			time.Sleep(5 * time.Millisecond)
+			check(msg, i)
+		}
+	}
+
+	t.Run("sent", func(t *testing.T) {
+		synctestTest(t, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			ps, peers := newPushPullNode(ctx, t)
+			expectIHave := func(expected func(i int) bool) func(string, int) {
+				return func(msg string, i int) {
+					for j, f := range peers[3:] {
+						if ihave := f.gossipAbout(msg) == 1; ihave != expected(i) || ihave == (f.copies(msg) == 1) {
+							t.Errorf("message %d, peer %d: got an IHAVE: %v, expected %v; %d copies", i, j+3, ihave, expected(i), f.copies(msg))
+						}
+					}
+				}
+			}
+			forEachMessage(ps, peers, 5, limit+2, expectIHave(func(i int) bool { return i < limit }))
+			time.Sleep(time.Second)
+			forEachMessage(ps, peers, 50, 1, expectIHave(func(int) bool { return true }))
+		})
+	})
+
+	t.Run("queued", func(t *testing.T) {
+		synctestTest(t, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			ps, peers := newPushPullNode(ctx, t)
+			queue := newRpcQueue(100) // nothing leaves it
+			withGSRouter(ps, func(gs *GossipSubRouter) { gs.p.peers[peers[3].ID()] = queue })
+			forEachMessage(ps, peers, 5, limit, func(string, int) {})
+			time.Sleep(time.Second)
+			forEachMessage(ps, peers, 50, 1, func(msg string, _ int) {
+				withGSRouter(ps, func(*GossipSubRouter) {
+					var last *RPC
+					for queue.queue.Len() > 0 {
+						last = queue.queue.Pop()
+					}
+					if len(last.GetPublish()) != 1 || string(last.GetPublish()[0].GetData()) != msg {
+						t.Errorf("expected a push while %d IHAVEs wait in the queue, got %v", limit, last)
+					}
+				})
+			})
+		})
+	})
+}
+
+// The router remembers the IHAVEs of one heartbeat interval only, also for a peer that it doesn't push to.
+func TestIHaveCounterForgets(t *testing.T) {
+	synctestTest(t, func(t *testing.T) {
+		ic := newIHaveCounter(time.Second)
+		p := peer.ID("peer")
+		ic.OnNewOutboundStream(p, GossipSubID_v12)
+		ihave := rpcWithControl(nil, []*pb.ControlIHave{{MessageIDs: []string{"id"}}}, nil, nil, nil, nil)
+		for range 50 {
+			ic.SendRPC(ihave, p)
+			ic.SendRPCCompleted(ihave, p, 0)
+			time.Sleep(300 * time.Millisecond)
+		}
+		if n := len(ic.peers[p].sent); n != 4 {
+			t.Errorf("expected the 4 IHAVEs of the last interval, got %d", n)
+		}
+		if n := ic.count(p); n != 3 {
+			t.Errorf("expected 3 IHAVEs to count, got %d", n)
+		}
+		ic.OnClosedOutboundStream(p)
+		if n := len(ic.peers); n != 0 {
+			t.Errorf("expected nothing about a peer that is gone, got %d peers", n)
+		}
+	})
 }

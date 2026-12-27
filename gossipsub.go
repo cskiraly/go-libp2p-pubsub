@@ -717,6 +717,7 @@ type GossipSubRouter struct {
 	gossipTracer *gossipTracer
 	requests     *requestTracker // nil without an IWantWindow
 	ownMessages  *ownMessages    // nil without an OwnGossipWait
+	ihaves       *ihaveCounter   // nil without PushPull
 	tagTracer    *tagTracer
 	gate         *peerGater
 
@@ -777,6 +778,10 @@ func (gs *GossipSubRouter) Attach(p *PubSub) {
 	if gs.params.OwnGossipWait > 0 {
 		gs.ownMessages = newOwnMessages(gs)
 		_ = WithRawTracer(gs.ownMessages)(p)
+	}
+	if gs.params.PushPull != nil {
+		gs.ihaves = newIHaveCounter(gs.params.HeartbeatInterval)
+		_ = WithRawTracer(gs.ihaves)(p)
 	}
 
 	gs.tracer = p.tracer
