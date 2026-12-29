@@ -90,6 +90,21 @@ func TestPushPull(t *testing.T) {
 			gs.params.IDontWantMessageThreshold = len(msg) + 1
 		}},
 		"own message": {msg: msg, own: true, pushed: 7},
+		"nobody takes announcements": {msg: msg, pushed: 6, nothing: nodes{0}, before: func(gs *GossipSubRouter, peers []*fakePeer) {
+			takeAnnouncements(gs)
+		}},
+		"all but one take announcements": {msg: msg, pushed: 2, announce: 4, copyTo: nodes{1}, nothing: nodes{0}, before: func(gs *GossipSubRouter, peers []*fakePeer) {
+			takeAnnouncements(gs, peers[2:]...)
+		}},
+		"one takes announcements": {msg: msg, pushed: 5, announce: 1, copyTo: nodes{2, 3, 4, 5, 6}, nothing: nodes{0}, before: func(gs *GossipSubRouter, peers []*fakePeer) {
+			takeAnnouncements(gs, peers[1])
+		}},
+		"one takes announcements and the others have it": {msg: msg, pushed: 0, announce: 1, nothing: nodes{0, 2, 3, 4, 5, 6}, before: func(gs *GossipSubRouter, peers []*fakePeer) {
+			takeAnnouncements(gs, peers[1])
+			for _, f := range peers[2:] {
+				f.dontWant(msg)
+			}
+		}},
 	} {
 		t.Run(name, func(t *testing.T) {
 			synctestTest(t, func(t *testing.T) {
@@ -123,6 +138,64 @@ func TestPushPull(t *testing.T) {
 				}
 			})
 		})
+	}
+}
+
+// takeAnnouncements limits push-pull to the peers that say that they take announcements, which are these.
+func takeAnnouncements(gs *GossipSubRouter, peers ...*fakePeer) {
+	gs.params.PushPullByExtension = true
+	for _, f := range peers {
+		gs.extensions.peerExtensions[f.ID()] = PeerExtensions{PushPull: true}
+	}
+}
+
+func TestPushPullExtension(t *testing.T) {
+	synctestTest(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		hosts := getDefaultHosts(t, 3)
+		time.Sleep(time.Millisecond) // identify starts to listen for new protocols
+		plus := GossipSubPlusParams()
+		plus.MaxIHaveMessages = PushPullIHaves
+		takes := plus
+		takes.TakeAnnouncements = true
+		router := getGossipsub(ctx, hosts[0], WithGossipSubParams(plus))
+		for i, params := range map[int]GossipSubParams{1: plus, 2: takes} {
+			if _, err := getGossipsub(ctx, hosts[i], WithGossipSubParams(params)).Subscribe("test"); err != nil {
+				t.Fatal(err)
+			}
+		}
+		connect(t, hosts[0], hosts[1])
+		connect(t, hosts[0], hosts[2])
+		time.Sleep(time.Second)
+		withGSRouter(router, func(gs *GossipSubRouter) {
+			for i, want := range map[int]bool{1: false, 2: true} {
+				if ext, ok := gs.extensions.peerExtensions[hosts[i].ID()]; !ok || ext.PushPull != want {
+					t.Errorf("node %d: takes announcements: %t (known: %t), want %t", i, ext.PushPull, ok, want)
+				}
+			}
+		})
+	})
+}
+
+func TestTakeAnnouncementsNeedsLimits(t *testing.T) {
+	params := GossipSubPlusParams()
+	params.TakeAnnouncements = true
+	if err := params.validate(); err == nil {
+		t.Error("expected an error for the default MaxIHaveMessages")
+	}
+	params.MaxIHaveMessages = PushPullIHaves
+	if err := params.validate(); err != nil {
+		t.Error(err)
+	}
+	params.IWantWindow = 0
+	if err := params.validate(); err == nil {
+		t.Error("expected an error without an IWantWindow")
+	}
+	params = GossipSubPlusParams()
+	params.PushPullByExtension = true
+	if err := params.validate(); err == nil {
+		t.Error("expected an error for PushPullByExtension without PushPull")
 	}
 }
 

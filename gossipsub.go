@@ -290,7 +290,22 @@ type GossipSubParams struct {
 	// PushPullPeers is the number of mesh peers to which the router pushes a message with PushPull. It
 	// pushes to one less for each mesh peer that has sent an IDONTWANT for the message.
 	PushPullPeers int
+
+	// PushPullByExtension limits push-pull to the peers that have said with an extension that they take
+	// announcements in place of pushes. The router pushes to its other mesh peers as before, and each of
+	// them that lacks the message counts towards PushPullPeers. So the nodes of a network can switch
+	// push-pull on at different times.
+	PushPullByExtension bool
+
+	// TakeAnnouncements tells the peers with an extension that the router takes announcements in place
+	// of pushes. It says how the router receives, and nothing about how it forwards. It needs an
+	// IWantWindow, and a MaxIHaveMessages of at least PushPullIHaves, on which the peers may count.
+	TakeAnnouncements bool
 }
+
+// PushPullIHaves is the number of RPCs with an IHAVE that a router with TakeAnnouncements accepts from a
+// peer in a heartbeat, at least.
+const PushPullIHaves = 512
 
 func (params *GossipSubParams) validate() error {
 	if !(params.HistoryGossip <= params.HistoryLength) {
@@ -312,6 +327,13 @@ func (params *GossipSubParams) validate() error {
 
 	if params.PushPull != nil && (params.IWantWindow <= 0 || params.PushPullPeers <= 0) {
 		return fmt.Errorf("params IWantWindow=%s and PushPullPeers=%d must be positive with PushPull", params.IWantWindow, params.PushPullPeers)
+	}
+
+	if params.PushPullByExtension && params.PushPull == nil {
+		return fmt.Errorf("param PushPullByExtension needs PushPull")
+	}
+	if params.TakeAnnouncements && (params.IWantWindow <= 0 || params.MaxIHaveMessages < PushPullIHaves) {
+		return fmt.Errorf("param TakeAnnouncements needs a positive IWantWindow, not %s, and a MaxIHaveMessages of at least %d, not %d", params.IWantWindow, PushPullIHaves, params.MaxIHaveMessages)
 	}
 
 	// Bootstrappers set D=D_lo=D_hi=D_out=0
@@ -684,6 +706,7 @@ func WithGossipSubParams(cfg GossipSubParams) Option {
 		gs.params = cfg
 		gs.connect = make(chan connectInfo, cfg.MaxPendingConnections)
 		gs.mcache = NewMessageCache(cfg.HistoryGossip, cfg.HistoryLength)
+		gs.extensions.myExtensions.PushPull = cfg.TakeAnnouncements
 
 		return nil
 	}

@@ -13,6 +13,7 @@ import (
 type PeerExtensions struct {
 	TestExtension   bool
 	PartialMessages bool
+	PushPull        bool // the peer takes announcements in place of pushes (TakeAnnouncements)
 }
 
 type TestExtensionConfig struct {
@@ -44,6 +45,7 @@ func peerExtensionsFromRPC(rpc *RPC) PeerExtensions {
 	if hasPeerExtensions(rpc) {
 		out.TestExtension = rpc.Control.Extensions.GetTestExtension()
 		out.PartialMessages = rpc.Control.Extensions.GetPartialMessages()
+		out.PushPull = rpc.Control.Extensions.GetPushPull()
 	}
 	return out
 }
@@ -66,6 +68,15 @@ func (pe *PeerExtensions) ExtendRPC(rpc *RPC) *RPC {
 			rpc.Control.Extensions = &pubsub_pb.ControlExtensions{}
 		}
 		rpc.Control.Extensions.PartialMessages = &pe.PartialMessages
+	}
+	if pe.PushPull {
+		if rpc.Control == nil {
+			rpc.Control = &pubsub_pb.ControlMessage{}
+		}
+		if rpc.Control.Extensions == nil {
+			rpc.Control.Extensions = &pubsub_pb.ControlExtensions{}
+		}
+		rpc.Control.Extensions.PushPull = &pe.PushPull
 	}
 	return rpc
 }

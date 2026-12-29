@@ -32,7 +32,14 @@ func (gs *GossipSubRouter) announceInstead(msg *Message, tosend map[peer.ID]stru
 		// to follow the rules.
 		_, candidate := tosend[p]
 		_, direct := gs.direct[p]
-		if candidate && !direct && gs.feature(GossipSubFeatureIdontwant, gs.peers[p]) {
+		if !candidate || direct {
+			continue
+		}
+		if gs.params.PushPullByExtension && !gs.extensions.peerExtensions[p].PushPull {
+			push--
+			continue
+		}
+		if gs.feature(GossipSubFeatureIdontwant, gs.peers[p]) {
 			peers = append(peers, p)
 		}
 	}
