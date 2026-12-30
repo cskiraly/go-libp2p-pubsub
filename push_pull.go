@@ -21,10 +21,12 @@ func (gs *GossipSubRouter) announceInstead(msg *Message, tosend map[peer.ID]stru
 
 	// A mesh peer that has sent an IDONTWANT has the message and can pass it on, so it saves a push.
 	push := gs.params.PushPullPeers
-	csum := computeChecksum(gs.p.idGen.ID(msg))
+	mid := gs.p.idGen.ID(msg)
+	csum := computeChecksum(mid)
 	var peers []peer.ID
 	for p := range gs.mesh[topic] {
-		if _, ok := gs.unwanted[p][csum]; ok {
+		_, unwanted := gs.unwanted[p][csum]
+		if _, idontwant := gs.holders.has(p, mid); unwanted || idontwant {
 			push--
 			continue
 		}

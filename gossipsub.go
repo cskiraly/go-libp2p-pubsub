@@ -250,6 +250,14 @@ type GossipSubParams struct {
 	// IDONTWANT is cleared when it's older than the TTL.
 	IDontWantMessageTTL int
 
+	// HolderTTL is the time for which the router remembers the peers that have shown that they have a
+	// message, by a copy, an IHAVE or an IDONTWANT, as long as it hasn't forwarded the message itself. It
+	// then neither pushes nor announces the message to them, but still answers their requests. An
+	// application may hold a message back, for example until it can validate it, and publish it later:
+	// HolderTTL should cover the longest such wait. If it is zero, the router skips only the peer that it
+	// got the message from, and those whose IDONTWANT is younger than IDontWantMessageTTL.
+	HolderTTL time.Duration
+
 	// IWantWindow is the time that a peer gets to deliver a message requested through IWANT before
 	// the router requests the message from another peer. With a window, the router stores the
 	// announcements of the messages it needs, and requests each message from one announcer at a time.
@@ -757,6 +765,7 @@ type GossipSubRouter struct {
 	requests     *requestTracker // nil without an IWantWindow
 	ownMessages  *ownMessages    // nil without an OwnGossipWait
 	ihaves       *ihaveCounter   // nil without PushPull
+	holders      *holders        // nil without a HolderTTL
 	tagTracer    *tagTracer
 	gate         *peerGater
 
@@ -821,6 +830,10 @@ func (gs *GossipSubRouter) Attach(p *PubSub) {
 	if gs.params.PushPull != nil {
 		gs.ihaves = newIHaveCounter(gs.params.HeartbeatInterval)
 		_ = WithRawTracer(gs.ihaves)(p)
+	}
+	if gs.params.HolderTTL > 0 {
+		gs.holders = newHolders(gs)
+		_ = WithRawTracer(gs.holders)(p)
 	}
 
 	gs.tracer = p.tracer
@@ -1034,6 +1047,9 @@ func (gs *GossipSubRouter) AcceptFrom(p peer.ID) AcceptStatus {
 func (gs *GossipSubRouter) Preprocess(from peer.ID, msgs []*Message) {
 	if from != gs.p.host.ID() {
 		gs.requests.arrived(msgs)
+		for _, msg := range msgs {
+			gs.holders.add(from, gs.p.idGen.ID(msg), false)
+		}
 	}
 
 	tmids := make(map[string][]string)
@@ -1141,6 +1157,7 @@ func (gs *GossipSubRouter) handleIHave(p peer.ID, ctl *pb.ControlMessage) []*pb.
 			}
 
 			gs.ownMessages.shown(mid)
+			gs.holders.add(p, mid, false)
 			if gs.p.seenMessage(mid) {
 				continue
 			}
@@ -1193,6 +1210,8 @@ func (gs *GossipSubRouter) handleIWant(p peer.ID, ctl *pb.ControlMessage) []*pb.
 	ihave := make(map[string]*pb.Message)
 	for _, iwant := range ctl.GetIwant() {
 		for _, mid := range iwant.GetMessageIDs() {
+			gs.holders.remove(p, mid)
+
 			// Check if that peer has sent IDONTWANT before, if so don't send them the message
 			if _, ok := gs.unwanted[p][computeChecksum(mid)]; ok {
 				continue
@@ -1425,6 +1444,7 @@ mainIDWLoop:
 				}
 			}
 			unwanted[computeChecksum(mid)] = gs.params.IDontWantMessageTTL
+			gs.holders.add(p, mid, true)
 			gs.ownMessages.shown(mid)
 		}
 	}
@@ -1615,6 +1635,10 @@ func (gs *GossipSubRouter) rpcs(msg *Message) iter.Seq2[peer.ID, *RPC] {
 
 		delete(tosend, from)
 		delete(tosend, peer.ID(msg.GetFrom()))
+		maps.DeleteFunc(tosend, func(p peer.ID, _ struct{}) bool {
+			has, _ := gs.holders.has(p, gs.p.idGen.ID(msg))
+			return has
+		})
 		if gs.iSupportSendingPartial(topic) {
 			// Skip sending full messages to the peers that requested partial messages
 			maps.DeleteFunc(tosend, func(pid peer.ID, _ struct{}) bool { return gs.peerRequestsPartial(pid, topic) })
@@ -1622,6 +1646,7 @@ func (gs *GossipSubRouter) rpcs(msg *Message) iter.Seq2[peer.ID, *RPC] {
 
 		push := rpcWithMessages(msg.Message)
 		announce := gs.announceInstead(msg, tosend)
+		gs.holders.forget(gs.p.idGen.ID(msg))
 		for pid := range tosend {
 			out := push
 			if slices.Contains(announce, pid) {
@@ -1929,6 +1954,7 @@ func (gs *GossipSubRouter) heartbeat() {
 
 	// clean up IDONTWANT counters
 	gs.clearIDontWantCounters()
+	gs.holders.expire()
 
 	// apply IWANT request penalties
 	gs.applyIwantPenalties()
