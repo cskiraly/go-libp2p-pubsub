@@ -253,9 +253,10 @@ type GossipSubParams struct {
 	// HolderTTL is the time for which the router remembers the peers that have shown that they have a
 	// message, by a copy, an IHAVE or an IDONTWANT, as long as it hasn't forwarded the message itself. It
 	// then neither pushes nor announces the message to them, but still answers their requests. An
-	// application may hold a message back, for example until it can validate it, and publish it later:
-	// HolderTTL should cover the longest such wait. If it is zero, the router skips only the peer that it
-	// got the message from, and those whose IDONTWANT is younger than IDontWantMessageTTL.
+	// application may hold a message back, for example until it can validate it, and publish it later. If
+	// a peer has the message by then, the router forwards it, without its rules for the node's own
+	// messages. HolderTTL should cover the longest such wait. If it is zero, the router skips only the
+	// peer that it got the message from, and those whose IDONTWANT is younger than IDontWantMessageTTL.
 	HolderTTL time.Duration
 
 	// IWantWindow is the time that a peer gets to deliver a message requested through IWANT before
@@ -1572,12 +1573,20 @@ func (gs *GossipSubRouter) Publish(msg *Message) {
 	}
 }
 
+// published tells whether the message comes from this node, so that no other node has it yet. A message
+// that the node publishes although a peer has it isn't its own: the application got it earlier, from a peer
+// or in another way, and has held it back.
+func (gs *GossipSubRouter) published(msg *Message) bool {
+	return msg.ReceivedFrom == gs.p.host.ID() && !gs.holders.any(gs.p.idGen.ID(msg))
+}
+
 func (gs *GossipSubRouter) rpcs(msg *Message) iter.Seq2[peer.ID, *RPC] {
 	return func(yield func(peer.ID, *RPC) bool) {
 		from := msg.ReceivedFrom
 		topic := msg.GetTopic()
 
-		own := gs.ownMessages != nil && from == gs.p.host.ID()
+		published := gs.published(msg)
+		own := gs.ownMessages != nil && published
 		if own {
 			gs.ownMessages.hold(msg)
 		} else {
@@ -1592,7 +1601,7 @@ func (gs *GossipSubRouter) rpcs(msg *Message) iter.Seq2[peer.ID, *RPC] {
 			return
 		}
 
-		if gs.floodPublish && from == gs.p.host.ID() {
+		if gs.floodPublish && published {
 			for p := range tmap {
 				_, direct := gs.direct[p]
 				if direct || gs.score.Score(p) >= gs.publishThreshold {

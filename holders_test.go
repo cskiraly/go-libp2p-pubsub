@@ -139,3 +139,89 @@ func TestHoldersLimit(t *testing.T) {
 		check(0)
 	})
 }
+
+// A message that a peer has isn't the node's own when the node publishes it: the router forwards it by
+// push-pull, and the peer that has it gets nothing.
+func TestPublishHeldBack(t *testing.T) {
+	const msg = "large"
+	for name, tc := range map[string]struct {
+		before           func(f *fakePeer)
+		pushed, announce int
+	}{
+		"own":            {nil, 7, 0},
+		"sent before":    {func(f *fakePeer) { f.push(msg) }, 2, 4},
+		"announced":      {func(f *fakePeer) { f.announce(msg) }, 2, 4}, // the node got it in another way
+		"with IDONTWANT": {func(f *fakePeer) { f.dontWant(msg) }, 1, 5}, // the peer passes it on, as with a message from a peer
+	} {
+		t.Run(name, func(t *testing.T) {
+			synctestTest(t, func(t *testing.T) {
+				ctx, cancel := context.WithCancel(context.Background())
+				defer cancel()
+				ps, peers := newPushPullNode(ctx, t, func(params *GossipSubParams) { params.HolderTTL = time.Minute })
+				ready := holdBack(t, ps)
+				if tc.before != nil {
+					tc.before(peers[0])
+					time.Sleep(10 * GossipSubHeartbeatInterval)
+				}
+				ready.Store(true)
+				if err := ps.Publish("test", []byte(msg)); err != nil {
+					t.Fatal(err)
+				}
+				time.Sleep(20 * time.Millisecond)
+				var pushed, announced int
+				for _, f := range peers {
+					pushed += f.copies(msg)
+					announced += f.gossipAbout(msg)
+				}
+				if pushed != tc.pushed || announced != tc.announce {
+					t.Errorf("%d pushes and %d announcements, want %d and %d", pushed, announced, tc.pushed, tc.announce)
+				}
+				if tc.before != nil && peers[0].copies(msg)+peers[0].gossipAbout(msg) > 0 {
+					t.Error("the message went to the peer that has it")
+				}
+				withGSRouter(ps, func(gs *GossipSubRouter) {
+					if _, held := gs.ownMessages.held[msg]; held != (tc.before == nil) {
+						t.Errorf("left out of the gossip like an own message: %t", held)
+					}
+				})
+			})
+		})
+	}
+}
+
+// With flood publishing a router sends its own messages to all peers, and those that it held back to its mesh.
+func TestFloodPublishHeldBack(t *testing.T) {
+	synctestTest(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		params := DefaultGossipSubParams()
+		params.HolderTTL = time.Minute
+		ps, peers := newNodeWithFakePeers(ctx, t, 4, WithGossipSubParams(params), WithFloodPublish(true))
+		ready := holdBack(t, ps)
+		peers[3].push("held back")
+		time.Sleep(20 * time.Millisecond)
+		ready.Store(true)
+		withGSRouter(ps, func(gs *GossipSubRouter) {
+			for i, f := range peers {
+				if delete(gs.mesh["test"], f.ID()); i == 0 {
+					gs.mesh["test"][f.ID()] = struct{}{}
+				}
+			}
+		})
+		for _, data := range []string{"own", "held back"} {
+			if err := ps.Publish("test", []byte(data)); err != nil {
+				t.Fatal(err)
+			}
+		}
+		time.Sleep(20 * time.Millisecond)
+		for i, f := range peers {
+			want := 0
+			if i == 0 {
+				want = 1
+			}
+			if own, held := f.copies("own"), f.copies("held back"); own != 1 || held != want {
+				t.Errorf("peer %d: %d copies of the own message and %d of the one that was held back", i, own, held)
+			}
+		}
+	})
+}

@@ -83,6 +83,19 @@ func (h *holders) has(p peer.ID, mid string) (has, idontwant bool) {
 	return has, idontwant
 }
 
+// any tells whether any peer has shown that it has the message.
+func (h *holders) any(mid string) bool {
+	if h == nil {
+		return false
+	}
+
+	h.Lock()
+	defer h.Unlock()
+
+	m, ok := h.messages[mid]
+	return ok && len(m.peers) > 0
+}
+
 // remove notes that p lacks the message after all, because it requests it.
 func (h *holders) remove(p peer.ID, mid string) {
 	if h == nil {

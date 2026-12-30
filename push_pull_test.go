@@ -14,10 +14,13 @@ import (
 
 // newPushPullNode returns a router that uses push-pull for messages of at least 5 bytes, and seven fake
 // peers that are all in its mesh.
-func newPushPullNode(ctx context.Context, t *testing.T) (*PubSub, []*fakePeer) {
+func newPushPullNode(ctx context.Context, t *testing.T, change ...func(*GossipSubParams)) (*PubSub, []*fakePeer) {
 	params := GossipSubPushPullParams(func(topic string, size int) bool { return topic == "test" && size >= 5 })
 	params.IDontWantMessageThreshold = 5
 	params.MaxIHaveMessages = 100
+	for _, f := range change {
+		f(&params)
+	}
 	ps, peers := newNodeWithFakePeers(ctx, t, 7, WithGossipSubParams(params))
 	withGSRouter(ps, func(gs *GossipSubRouter) {
 		for _, f := range peers {

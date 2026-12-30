@@ -15,7 +15,7 @@ func (gs *GossipSubRouter) announceInstead(msg *Message, tosend map[peer.ID]stru
 	topic, size := msg.GetTopic(), len(msg.GetData())
 	if gs.params.PushPull == nil || !gs.params.PushPull(topic, size) ||
 		size < gs.params.IDontWantMessageThreshold || // nodes send no IDONTWANT for it
-		msg.ReceivedFrom == gs.p.host.ID() { // no other node has it yet
+		gs.published(msg) {
 		return nil
 	}
 
