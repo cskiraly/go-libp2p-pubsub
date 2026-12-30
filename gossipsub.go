@@ -242,6 +242,13 @@ type GossipSubParams struct {
 	// the router may apply bahavioural penalties.
 	IWantFollowupTime time.Duration
 
+	// MaxBrokenPromises limits how many broken promises of a peer count at one heartbeat. The router
+	// follows one message of each IWANT. If peers announce every message on its own, as with PushPull, each
+	// late message counts, and a delay of a few seconds can cost an honest peer its place in the mesh. With
+	// a limit of one, a delay counts once for each heartbeat over which its promises break, as if the
+	// messages had been announced together at each heartbeat. Zero means no limit.
+	MaxBrokenPromises int
+
 	// IDONTWANT is only sent for messages larger than the threshold. This should be greater than
 	// D_high * the size of the message id. Otherwise, the attacker can do the amplication attack by sending
 	// small messages while the receiver replies back with larger IDONTWANT messages.
@@ -2251,8 +2258,12 @@ func (gs *GossipSubRouter) clearIDontWantCounters() {
 
 func (gs *GossipSubRouter) applyIwantPenalties() {
 	for p, count := range gs.gossipTracer.GetBrokenPromises() {
-		gs.logger.Info("peer didn't follow up in IWANT requests; adding penalty", "peer", p, "requestCount", count)
-		gs.score.AddPenalty(p, count)
+		counted := count
+		if limit := gs.params.MaxBrokenPromises; limit > 0 {
+			counted = min(count, limit)
+		}
+		gs.score.AddPenalty(p, counted)
+		gs.logger.Info("peer didn't follow up in IWANT requests; adding penalty", "peer", p, "requestCount", count, "counted", counted, "score", gs.score.Score(p))
 	}
 }
 

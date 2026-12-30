@@ -849,3 +849,62 @@ func TestRequestsInNetwork(t *testing.T) {
 		}
 	})
 }
+
+// Late answers count at most once for each peer and heartbeat, but the promises that are still open can break at
+// the next one. So a peer that never answers loses score as fast as one that announces a message at each heartbeat.
+func TestMaxBrokenPromises(t *testing.T) {
+	for name, tc := range map[string]struct {
+		limit    int
+		answer   bool // after 4 s; otherwise never
+		announce []time.Duration
+		want     float64
+	}{
+		"no limit, late":  {0, true, make([]time.Duration, 40), 40},
+		"limit, late":     {1, true, make([]time.Duration, 40), 1},
+		"limit of three":  {3, true, make([]time.Duration, 40), 3},
+		"limit, never":    {1, false, make([]time.Duration, 40), 1},
+		"two heartbeats":  {1, false, []time.Duration{0, 0, time.Second, time.Second}, 2},
+		"three of a peer": {1, false, []time.Duration{0, time.Second, 2 * time.Second}, 3},
+	} {
+		t.Run(name, func(t *testing.T) {
+			synctestTest(t, func(t *testing.T) {
+				ctx, cancel := context.WithCancel(context.Background())
+				defer cancel()
+				params := requestParams()
+				params.MaxIHaveMessages = PushPullIHaves
+				params.MaxBrokenPromises = tc.limit
+				// the router requests all messages at once, and each request is an RPC of its own
+				ps, peers := newNodeWithFakePeers(ctx, t, 2, WithGossipSubParams(params), WithPeerOutboundQueueSize(100), WithPeerScore(
+					&PeerScoreParams{
+						AppSpecificScore:       func(peer.ID) float64 { return 0 },
+						BehaviourPenaltyWeight: -1,
+						BehaviourPenaltyDecay:  0.999999,
+						DecayInterval:          time.Hour,
+						DecayToZero:            0.01,
+					},
+					&PeerScoreThresholds{GossipThreshold: -1e9, PublishThreshold: -1e9, GraylistThreshold: -1e9}))
+				start := time.Now()
+				var ids []string
+				for i, at := range tc.announce {
+					time.Sleep(time.Until(start.Add(at)))
+					ids = append(ids, fmt.Sprintf("late-%d", i))
+					peers[0].announce(ids[i])
+				}
+				if tc.answer {
+					time.Sleep(time.Until(start.Add(4*time.Second + 100*time.Millisecond)))
+					peers[0].push(ids...)
+				}
+				time.Sleep(time.Until(start.Add(10 * time.Second)))
+				withGSRouter(ps, func(gs *GossipSubRouter) {
+					gs.score.Lock()
+					defer gs.score.Unlock()
+					for i, want := range []float64{tc.want, 0} {
+						if n := gs.score.peerStats[peers[i].ID()].behaviourPenalty; n != want {
+							t.Errorf("the penalty of peer %d is %.0f, want %.0f", i, n, want)
+						}
+					}
+				})
+			})
+		})
+	}
+}
