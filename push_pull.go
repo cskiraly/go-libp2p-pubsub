@@ -1,6 +1,7 @@
 package pubsub
 
 import (
+	"maps"
 	"slices"
 	"sync"
 	"time"
@@ -65,71 +66,105 @@ type ihaveCounter struct {
 	interval time.Duration
 
 	sync.Mutex
-	peers map[peer.ID]*ihaveCount
-}
-
-type ihaveCount struct {
-	queued int
-	sent   []time.Time // when they left the send queue, the oldest first
+	// when each RPC was sent, or zero while it waits in the send queue
+	rpcs map[peer.ID]map[*RPC]time.Time
 }
 
 func newIHaveCounter(interval time.Duration) *ihaveCounter {
-	return &ihaveCounter{interval: interval, peers: make(map[peer.ID]*ihaveCount)}
+	return &ihaveCounter{interval: interval, rpcs: make(map[peer.ID]map[*RPC]time.Time)}
+}
+
+// expired returns a function that tells whether an RPC sent at a certain time no longer counts.
+func (ic *ihaveCounter) expired() func(sent time.Time) bool {
+	start := time.Now().Add(-ic.interval)
+	return func(sent time.Time) bool { return !sent.IsZero() && sent.Before(start) }
 }
 
 // count returns the number of RPCs with an IHAVE that count towards the limit of the peer.
-func (ic *ihaveCounter) count(p peer.ID) int {
+func (ic *ihaveCounter) count(p peer.ID) (n int) {
 	ic.Lock()
 	defer ic.Unlock()
 
-	c, ok := ic.peers[p]
-	if !ok {
-		return 0
+	expired := ic.expired()
+	for _, sent := range ic.rpcs[p] {
+		if !expired(sent) {
+			n++
+		}
 	}
-	ic.expire(c)
-	return c.queued + len(c.sent)
+	return n
 }
 
-// expire forgets the RPCs that were sent more than a heartbeat interval ago.
-func (ic *ihaveCounter) expire(c *ihaveCount) {
-	start := time.Now().Add(-ic.interval)
-	c.sent = slices.DeleteFunc(c.sent, func(t time.Time) bool { return t.Before(start) })
+// expire forgets the RPCs that no longer count. The peers are those with an open stream.
+func (ic *ihaveCounter) expire(peers map[peer.ID]protocol.ID) {
+	if ic == nil {
+		return
+	}
+
+	ic.Lock()
+	defer ic.Unlock()
+
+	expired := ic.expired()
+	for p, rpcs := range ic.rpcs {
+		if _, ok := peers[p]; !ok {
+			ic.queueGone(p)
+		}
+		maps.DeleteFunc(rpcs, func(_ *RPC, sent time.Time) bool { return expired(sent) })
+		if len(rpcs) == 0 {
+			delete(ic.rpcs, p)
+		}
+	}
+}
+
+// queueGone counts the RPCs in the send queue of an earlier stream as sent now. The last one may have been
+// sent, and SendRPCCompleted comes later. A push too many does less harm than an IHAVE that the peer ignores.
+func (ic *ihaveCounter) queueGone(p peer.ID) {
+	now := time.Now()
+	for rpc, sent := range ic.rpcs[p] {
+		if sent.IsZero() {
+			ic.rpcs[p][rpc] = now
+		}
+	}
+}
+
+func (ic *ihaveCounter) set(p peer.ID, rpc *RPC, sent time.Time) {
+	if ic.rpcs[p] == nil {
+		ic.rpcs[p] = make(map[*RPC]time.Time)
+	}
+	ic.rpcs[p][rpc] = sent
 }
 
 var _ RawTracer = (*ihaveCounter)(nil)
 
+// SendRPC is called when an RPC is in the send queue. The RPC can already have been sent by then.
+func (ic *ihaveCounter) SendRPC(rpc *RPC, p peer.ID) {
+	if len(rpc.GetControl().GetIhave()) == 0 {
+		return
+	}
+
+	ic.Lock()
+	defer ic.Unlock()
+
+	if _, ok := ic.rpcs[p][rpc]; !ok {
+		ic.set(p, rpc, time.Time{})
+	}
+}
+
+// SendRPCCompleted can be called after the stream has closed, and even after the next one has opened.
+func (ic *ihaveCounter) SendRPCCompleted(rpc *RPC, p peer.ID, _ time.Duration) {
+	if len(rpc.GetControl().GetIhave()) == 0 {
+		return
+	}
+
+	ic.Lock()
+	defer ic.Unlock()
+
+	ic.set(p, rpc, time.Now())
+}
+
+// OnNewOutboundStream keeps the count, because the peer keeps its own when it reconnects.
 func (ic *ihaveCounter) OnNewOutboundStream(p peer.ID, _ protocol.ID) {
 	ic.Lock()
 	defer ic.Unlock()
 
-	ic.peers[p] = &ihaveCount{}
-}
-
-func (ic *ihaveCounter) OnClosedOutboundStream(p peer.ID) {
-	ic.Lock()
-	defer ic.Unlock()
-
-	delete(ic.peers, p)
-}
-
-// SendRPC is called when an RPC is in the send queue. The RPC can already have left it by then, so the
-// number of queued RPCs can be negative for a moment.
-func (ic *ihaveCounter) SendRPC(rpc *RPC, p peer.ID) {
-	ic.Lock()
-	defer ic.Unlock()
-
-	if c, ok := ic.peers[p]; ok && len(rpc.GetControl().GetIhave()) > 0 {
-		c.queued++
-	}
-}
-
-func (ic *ihaveCounter) SendRPCCompleted(rpc *RPC, p peer.ID, _ time.Duration) {
-	ic.Lock()
-	defer ic.Unlock()
-
-	if c, ok := ic.peers[p]; ok && len(rpc.GetControl().GetIhave()) > 0 {
-		c.queued--
-		ic.expire(c)
-		c.sent = append(c.sent, time.Now())
-	}
+	ic.queueGone(p)
 }

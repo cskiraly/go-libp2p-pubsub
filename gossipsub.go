@@ -1967,6 +1967,7 @@ func (gs *GossipSubRouter) heartbeat() {
 
 	// clean up iasked counters
 	gs.clearIHaveCounters()
+	gs.ihaves.expire(gs.peers)
 
 	// clean up IDONTWANT counters
 	gs.clearIDontWantCounters()

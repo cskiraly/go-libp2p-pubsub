@@ -113,6 +113,13 @@ func (f *fakePeer) gotIDontWant(mid string) bool {
 	return false
 }
 
+// stopSending gives the peer a send queue that nothing is sent from.
+func (f *fakePeer) stopSending(ps *PubSub) *rpcQueue {
+	q := newRpcQueue(10)
+	withGSRouter(ps, func(gs *GossipSubRouter) { gs.p.peers[f.ID()] = q })
+	return q
+}
+
 // newNodeWithFakePeers returns a router that is subscribed to a topic and connected to n fake peers.
 // The ID of a message is its data.
 func newNodeWithFakePeers(ctx context.Context, t *testing.T, n int, opts ...Option) (*PubSub, []*fakePeer) {

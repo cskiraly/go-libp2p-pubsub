@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/libp2p/go-libp2p/core/peer"
+	"github.com/libp2p/go-libp2p/core/protocol"
 
 	pb "github.com/libp2p/go-libp2p-pubsub/pb"
 )
@@ -286,87 +287,217 @@ func TestPushPullNeedsRequestWindow(t *testing.T) {
 	}
 }
 
-// A router pushes to a peer that would ignore another IHAVE.
+// The router pushes to a peer that would ignore another IHAVE.
 func TestPushPullAtIHaveLimit(t *testing.T) {
 	const limit = 3
-	forEachMessage := func(ps *PubSub, peers []*fakePeer, first, n int, check func(msg string, i int)) {
-		withGSRouter(ps, func(gs *GossipSubRouter) { gs.params.MaxIHaveMessages = limit })
-		for i := range n {
-			msg := strings.Repeat("x", first+i)
-			peers[1].dontWant(msg)
-			peers[2].dontWant(msg) // so that the router pushes to no other peer
-			time.Sleep(5 * time.Millisecond)
-			peers[0].push(msg)
-			time.Sleep(5 * time.Millisecond)
-			check(msg, i)
-		}
-	}
-
-	t.Run("sent", func(t *testing.T) {
-		synctestTest(t, func(t *testing.T) {
-			ctx, cancel := context.WithCancel(context.Background())
-			defer cancel()
-			ps, peers := newPushPullNode(ctx, t)
-			expectIHave := func(expected func(i int) bool) func(string, int) {
-				return func(msg string, i int) {
-					for j, f := range peers[3:] {
-						if ihave := f.gossipAbout(msg) == 1; ihave != expected(i) || ihave == (f.copies(msg) == 1) {
-							t.Errorf("message %d, peer %d: got an IHAVE: %v, expected %v; %d copies", i, j+3, ihave, expected(i), f.copies(msg))
-						}
+	for name, test := range map[string]func(t *testing.T, n *ihaveLimitNode){
+		"sent": func(t *testing.T, n *ihaveLimitNode) {
+			for range limit {
+				n.forward(nil, []int{3, 4, 5, 6})
+			}
+			n.forward([]int{3, 4, 5, 6}, nil)
+			time.Sleep(time.Second)
+			n.forward(nil, []int{3, 4, 5, 6})
+			time.Sleep(2 * time.Second)
+			withGSRouter(n.ps, func(gs *GossipSubRouter) {
+				if n := len(gs.ihaves.rpcs); n != 0 {
+					t.Errorf("expected the heartbeat to forget the old IHAVEs, got those to %d peers", n)
+				}
+			})
+		},
+		"queued": func(t *testing.T, n *ihaveLimitNode) {
+			q := n.peers[3].stopSending(n.ps)
+			for range limit {
+				n.forward(nil, []int{4, 5, 6}) // and one IHAVE in the queue
+			}
+			time.Sleep(time.Second)
+			msg := n.forward(nil, []int{4, 5, 6}) // only peer 3 is still at the limit
+			q.queueMu.Lock()
+			defer q.queueMu.Unlock()
+			rpcs := q.queue.normal
+			if last := rpcs[len(rpcs)-1]; len(last.GetPublish()) != 1 || string(last.GetPublish()[0].GetData()) != msg {
+				t.Errorf("expected a push after %d IHAVEs in the queue, got %v", limit, last)
+			}
+		},
+		// the peer's count goes on when it reconnects
+		"reconnected": func(t *testing.T, n *ihaveLimitNode) {
+			for range limit {
+				n.forward(nil, []int{3, 4, 5, 6})
+			}
+			// the writer of the old stream hasn't reported its last RPC yet
+			var late *RPC
+			p := n.peers[3].ID()
+			withGSRouter(n.ps, func(gs *GossipSubRouter) {
+				gs.ihaves.Lock()
+				defer gs.ihaves.Unlock()
+				for rpc, sent := range gs.ihaves.rpcs[p] {
+					if late == nil || sent.After(gs.ihaves.rpcs[p][late]) {
+						late = rpc
 					}
 				}
-			}
-			forEachMessage(ps, peers, 5, limit+2, expectIHave(func(i int) bool { return i < limit }))
+				gs.ihaves.rpcs[p][late] = time.Time{}
+			})
+			n.reconnect(3)
+			n.forward([]int{3, 4, 5, 6}, nil)
+			withGSRouter(n.ps, func(gs *GossipSubRouter) { gs.ihaves.SendRPCCompleted(late, p, 0) })
 			time.Sleep(time.Second)
-			forEachMessage(ps, peers, 50, 1, expectIHave(func(int) bool { return true }))
+			n.forward(nil, []int{3, 4, 5, 6})
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			synctestTest(t, func(t *testing.T) {
+				ctx, cancel := context.WithCancel(context.Background())
+				defer cancel()
+				ps, peers := newPushPullNode(ctx, t)
+				withGSRouter(ps, func(gs *GossipSubRouter) { gs.params.MaxIHaveMessages = limit })
+				test(t, &ihaveLimitNode{t: t, ctx: ctx, ps: ps, peers: peers})
+			})
 		})
-	})
+	}
+}
 
-	t.Run("queued", func(t *testing.T) {
-		synctestTest(t, func(t *testing.T) {
-			ctx, cancel := context.WithCancel(context.Background())
-			defer cancel()
-			ps, peers := newPushPullNode(ctx, t)
-			queue := newRpcQueue(100) // nothing leaves it
-			withGSRouter(ps, func(gs *GossipSubRouter) { gs.p.peers[peers[3].ID()] = queue })
-			forEachMessage(ps, peers, 5, limit, func(string, int) {})
+type ihaveLimitNode struct {
+	t     *testing.T
+	ctx   context.Context
+	ps    *PubSub
+	peers []*fakePeer
+	sent  int
+}
+
+// forward has peer 0 send a new message, which peers 1 and 2 don't want, so that no other peer has to get a
+// push. It checks which of the others get a copy, and which an IHAVE.
+func (n *ihaveLimitNode) forward(copies, ihaves []int) string {
+	n.t.Helper()
+	n.sent++
+	msg := strings.Repeat("x", 5+n.sent)
+	n.peers[1].dontWant(msg)
+	n.peers[2].dontWant(msg)
+	time.Sleep(5 * time.Millisecond)
+	n.peers[0].push(msg)
+	time.Sleep(5 * time.Millisecond)
+	var gotCopies, gotIHaves []int
+	for i, f := range n.peers {
+		for range f.copies(msg) {
+			gotCopies = append(gotCopies, i)
+		}
+		for range f.gossipAbout(msg) {
+			gotIHaves = append(gotIHaves, i)
+		}
+	}
+	if !slices.Equal(gotCopies, copies) || !slices.Equal(gotIHaves, ihaves) {
+		n.t.Errorf("message %d: expected copies to %v and IHAVEs to %v, got them to %v and %v", n.sent, copies, ihaves, gotCopies, gotIHaves)
+	}
+	return msg
+}
+
+// reconnect closes the connection to a peer, and puts it back into the mesh when it is connected again.
+func (n *ihaveLimitNode) reconnect(i int) {
+	n.t.Helper()
+	old := n.peers[i]
+	connected := func() (ok bool) {
+		withGSRouter(n.ps, func(gs *GossipSubRouter) { _, ok = gs.peers[old.ID()] })
+		return ok
+	}
+	old.stop()
+	if err := n.ps.host.Network().ClosePeer(old.ID()); err != nil {
+		n.t.Fatal(err)
+	}
+	time.Sleep(20 * time.Millisecond)
+	if connected() {
+		n.t.Fatal("expected the peer to be gone")
+	}
+	n.peers[i] = newFakePeer(n.ctx, n.t, old.Host, "test")
+	connect(n.t, n.ps.host, old.Host)
+	time.Sleep(20 * time.Millisecond)
+	if !connected() {
+		n.t.Fatal("expected the peer to be back")
+	}
+	withGSRouter(n.ps, func(gs *GossipSubRouter) { gs.mesh["test"][old.ID()] = struct{}{} })
+}
+
+func TestIHaveCounter(t *testing.T) {
+	const p = peer.ID("peer")
+	open := map[peer.ID]protocol.ID{p: GossipSubID_v12}
+	ihave := func() *RPC {
+		return rpcWithControl(nil, []*pb.ControlIHave{{MessageIDs: []string{"id"}}}, nil, nil, nil, nil)
+	}
+	for name, test := range map[string]func(ic *ihaveCounter, expect func(int)){
+		"other RPCs": func(ic *ihaveCounter, expect func(int)) {
+			other := rpcWithMessages(&pb.Message{})
+			ic.SendRPC(other, p)
+			expect(0)
+			ic.SendRPCCompleted(other, p, 0)
+			expect(0)
+		},
+		"sent before SendRPC": func(ic *ihaveCounter, expect func(int)) {
+			rpc := ihave()
+			ic.SendRPCCompleted(rpc, p, 0)
+			ic.SendRPC(rpc, p)
+			expect(1)
+			time.Sleep(1100 * time.Millisecond)
+			expect(0)
+		},
+		// the late RPC counts already before SendRPCCompleted, and the one that wasn't sent for an interval
+		"sent on a stream that has closed": func(ic *ihaveCounter, expect func(int)) {
+			late := ihave()
+			ic.SendRPC(late, p)
+			ic.SendRPC(ihave(), p)
+			ic.OnClosedOutboundStream(p)
+			ic.OnNewOutboundStream(p, GossipSubID_v12)
+			ic.SendRPC(ihave(), p) // waits in the new queue
+			expect(3)
+			ic.SendRPCCompleted(late, p, 0)
+			expect(3)
+			time.Sleep(1100 * time.Millisecond)
+			expect(1)
+		},
+		"waits in the queue": func(ic *ihaveCounter, expect func(int)) {
+			ic.SendRPC(ihave(), p)
+			for range 3 {
+				ic.expire(open)
+				time.Sleep(1100 * time.Millisecond)
+			}
+			expect(1)
+		},
+		"stream never opened": func(ic *ihaveCounter, expect func(int)) {
+			ic.SendRPC(ihave(), p)
+			ic.expire(nil)
+			expect(1)
+			time.Sleep(1100 * time.Millisecond)
+			ic.expire(nil)
+			if n := len(ic.rpcs); n != 0 {
+				t.Errorf("expected nothing about a peer without a stream, got %d peers", n)
+			}
+		},
+		"forgets": func(ic *ihaveCounter, expect func(int)) {
+			for range 50 {
+				rpc := ihave()
+				ic.SendRPC(rpc, p)
+				ic.SendRPCCompleted(rpc, p, 0)
+				time.Sleep(300 * time.Millisecond)
+				ic.expire(open)
+			}
+			expect(3)
+			if n := len(ic.rpcs[p]); n != 3 {
+				t.Errorf("expected 3 stored RPCs, got %d", n)
+			}
 			time.Sleep(time.Second)
-			forEachMessage(ps, peers, 50, 1, func(msg string, _ int) {
-				withGSRouter(ps, func(*GossipSubRouter) {
-					var last *RPC
-					for queue.queue.Len() > 0 {
-						last = queue.queue.Pop()
-					}
-					if len(last.GetPublish()) != 1 || string(last.GetPublish()[0].GetData()) != msg {
-						t.Errorf("expected a push while %d IHAVEs wait in the queue, got %v", limit, last)
+			ic.expire(open)
+			if n := len(ic.rpcs); n != 0 {
+				t.Errorf("expected nothing about a peer without recent IHAVEs, got %d peers", n)
+			}
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			synctestTest(t, func(t *testing.T) {
+				ic := newIHaveCounter(time.Second)
+				test(ic, func(expected int) {
+					t.Helper()
+					if n := ic.count(p); n != expected {
+						t.Errorf("expected %d IHAVEs to count, got %d", expected, n)
 					}
 				})
 			})
 		})
-	})
-}
-
-// The router remembers the IHAVEs of one heartbeat interval only, also for a peer that it doesn't push to.
-func TestIHaveCounterForgets(t *testing.T) {
-	synctestTest(t, func(t *testing.T) {
-		ic := newIHaveCounter(time.Second)
-		p := peer.ID("peer")
-		ic.OnNewOutboundStream(p, GossipSubID_v12)
-		ihave := rpcWithControl(nil, []*pb.ControlIHave{{MessageIDs: []string{"id"}}}, nil, nil, nil, nil)
-		for range 50 {
-			ic.SendRPC(ihave, p)
-			ic.SendRPCCompleted(ihave, p, 0)
-			time.Sleep(300 * time.Millisecond)
-		}
-		if n := len(ic.peers[p].sent); n != 4 {
-			t.Errorf("expected the 4 IHAVEs of the last interval, got %d", n)
-		}
-		if n := ic.count(p); n != 3 {
-			t.Errorf("expected 3 IHAVEs to count, got %d", n)
-		}
-		ic.OnClosedOutboundStream(p)
-		if n := len(ic.peers); n != 0 {
-			t.Errorf("expected nothing about a peer that is gone, got %d peers", n)
-		}
-	})
+	}
 }
